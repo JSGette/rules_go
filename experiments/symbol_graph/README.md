@@ -1,5 +1,7 @@
 # Per-archive symbol graphs for Go links
 
+See the [Datadog Agent measurements](RESULTS.md).
+
 Experimental flag `--features=go_symbol_graph`. This includes the
 [package plan](../link_plan/README.md) unless that feature is disabled.
 It targets the **Go 1.26.10 Linux amd64 SDK and Linux amd64 executables**.
