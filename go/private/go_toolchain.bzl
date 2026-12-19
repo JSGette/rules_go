@@ -24,6 +24,50 @@ load("//go/private/actions:binary.bzl", "emit_binary")
 load("//go/private/actions:link.bzl", "emit_link")
 load("//go/private/actions:stdlib.bzl", "emit_stdlib")
 
+def _symbol_linker_impl(ctx):
+    sdk = ctx.attr.sdk[GoSDK]
+    out = ctx.actions.declare_file(ctx.label.name + ".graphlink")
+    ctx.actions.run_shell(
+        outputs = [out],
+        inputs = depset(
+            [ctx.file._graph_overlay, ctx.file._graph_source, sdk.go],
+            transitive = [sdk.headers, sdk.srcs, sdk.libs, sdk.tools],
+        ),
+        arguments = [sdk.go.path, ctx.file._graph_overlay.path, ctx.file._graph_source.path, out.path],
+        command = """
+set -eu
+dir="$PWD/$4.work"
+mkdir -p "$dir"
+trap 'rm -rf "$dir"' EXIT
+export GOCACHE="$dir/cache" GOPATH="$dir/gopath" GOMODCACHE="$dir/modcache"
+root=$("$1" env GOROOT)
+"$1" run "$2" "$root" "$PWD/$3" "$dir" > "$dir/overlay.json"
+"$1" build -trimpath -ldflags=-buildid= -overlay="$dir/overlay.json" -o "$4" cmd/link
+""",
+        env = {
+            "CGO_ENABLED": "0",
+            "GO111MODULE": "off",
+            "GOENV": "off",
+            "GOEXPERIMENT": sdk.experiments,
+            "GOMAXPROCS": "2",
+            "GOTELEMETRY": "off",
+            "GOTOOLCHAIN": "local",
+        },
+        toolchain = None,
+        mnemonic = "GoGraphLinkerBuild",
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+# Build once in the execution configuration, shared across target transitions.
+go_symbol_linker = rule(
+    implementation = _symbol_linker_impl,
+    attrs = {
+        "sdk": attr.label(mandatory = True, providers = [GoSDK]),
+        "_graph_overlay": attr.label(default = Label("//go/private/symbolgraph:overlay.go"), allow_single_file = True),
+        "_graph_source": attr.label(default = Label("//go/private/symbolgraph:graph.go.in"), allow_single_file = True),
+    },
+)
+
 def _go_toolchain_impl(ctx):
     sdk = ctx.attr.sdk[GoSDK]
     cross_compile = ctx.attr.goos != sdk.goos or ctx.attr.goarch != sdk.goarch
@@ -50,6 +94,7 @@ def _go_toolchain_impl(ctx):
 
             # Internal fields -- may be read by emit functions.
             _builder = ctx.executable.builder,
+            _symbol_linker = ctx.file.symbol_linker,
             _pack = ctx.executable.pack,
             _covdata = ctx.executable.covdata,
         ),
@@ -58,6 +103,7 @@ def _go_toolchain_impl(ctx):
 go_toolchain = rule(
     _go_toolchain_impl,
     attrs = {
+        "symbol_linker": attr.label(cfg = "exec", allow_single_file = True),
         # Minimum requirements to specify a toolchain
         "builder": attr.label(
             mandatory = True,
@@ -103,7 +149,7 @@ go_toolchain = rule(
     provides = [platform_common.ToolchainInfo],
 )
 
-def declare_go_toolchains(exec_goos, sdk, builder, pack, covdata):
+def declare_go_toolchains(exec_goos, sdk, builder, pack, covdata, symbol_linker = None):
     """Declares go_toolchain targets for each platform."""
     for p in PLATFORMS:
         if p.cgo:
@@ -123,6 +169,7 @@ def declare_go_toolchains(exec_goos, sdk, builder, pack, covdata):
             goarch = p.goarch,
             sdk = sdk,
             builder = builder,
+            symbol_linker = symbol_linker,
             pack = pack,
             covdata = covdata,
             link_flags = link_flags,

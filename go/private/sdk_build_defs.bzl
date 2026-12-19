@@ -14,7 +14,7 @@
 
 load("@io_bazel_rules_go//go:def.bzl", "go_sdk")
 load("@io_bazel_rules_go//go/private:common.bzl", "RULES_GO_STDLIB_PREFIX")
-load("@io_bazel_rules_go//go/private:go_toolchain.bzl", "declare_go_toolchains")
+load("@io_bazel_rules_go//go/private:go_toolchain.bzl", "declare_go_toolchains", "go_symbol_linker")
 load("@io_bazel_rules_go//go/private/rules:binary.bzl", "go_tool_binary")
 load("@io_bazel_rules_go//go/private/rules:sdk.bzl", "package_list")
 load("@io_bazel_rules_go//go/private/rules:transition.bzl", "non_go_reset_target")
@@ -98,7 +98,24 @@ def define_sdk_repository_targets(
         root_file = "ROOT",
     )
 
+    # The overlay targets SDK internals. Keep other SDKs on their stock link path.
+    graph_tool = None
+    if version == "1.26.10" and goos == "linux" and goarch == "amd64":
+        go_symbol_linker(
+            name = "symbol_linker",
+            sdk = ":go_sdk",
+            exec_compatible_with = exec_compatible_with,
+            tags = ["manual"],
+        )
+        non_go_reset_target(
+            name = "symbol_linker_reset",
+            dep = ":symbol_linker",
+            tags = ["manual"],
+        )
+        graph_tool = ":symbol_linker_reset"
+
     declare_go_toolchains(
+        symbol_linker = graph_tool,
         builder = ":builder_reset",
         covdata = ":covdata_reset",
         exec_goos = goos,

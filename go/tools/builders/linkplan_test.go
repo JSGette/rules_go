@@ -83,3 +83,14 @@ func TestLinkPlan(t *testing.T) {
 		t.Fatalf("unused duplicate must still fail, got %v", err)
 	}
 }
+
+func TestUnusedGraphs(t *testing.T) {
+	manifest := []byte("d/unread.a.symgraph\nd/retained.a.symgraph\n")
+	skipped := []byte("d/unread.a\nd/no-graph.a\n")
+	if got, want := string(unusedGraphs(skipped, manifest)), string(skipped)+"d/unread.a.symgraph\n"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if got := unusedGraphs(nil, manifest); len(got) != 0 {
+		t.Fatalf("unexpected unused inputs %q", got)
+	}
+}

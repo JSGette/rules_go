@@ -120,8 +120,14 @@ def emit_link(
 
     # Package import manifests are stable across most Go body edits. Plan
     # only ordinary Linux links. Split cgo has its own native object plan.
+    graph_linker = getattr(go.toolchain, "_symbol_linker", None)
+    graph_link = (
+        "go_symbol_graph" in go._ctx.features and
+        "go_symbol_graph" not in go._ctx.disabled_features and
+        graph_linker != None and go.mode.goarch == "amd64"
+    )
     plan_link = (
-        "go_link_plan" in go._ctx.features and
+        (graph_link or "go_link_plan" in go._ctx.features) and
         "go_link_plan" not in go._ctx.disabled_features and
         go.sdk.goos == "linux" and go.mode.goos == "linux" and
         go.mode.linkmode == LINKMODE_NORMAL and
@@ -328,7 +334,22 @@ def emit_link(
             toolchain = GO_TOOLCHAIN_LABEL,
             exec_group = exec_group,
         )
-        inputs = depset([plan, skipped], transitive = [link_inputs])
+        extra_inputs = [plan, skipped]
+        if graph_link:
+            graphs = depset([d._symbol_graph for d in all_archive_data.to_list() if getattr(d, "_symbol_graph", None)])
+            manifest = go.actions.declare_file(executable.basename + ".graphs", sibling = executable)
+            graph_stats = go.actions.declare_file(executable.basename + ".graph-stats.json", sibling = executable)
+            paths = go.actions.args()
+            paths.add_all(graphs)
+            paths.set_param_file_format("multiline")
+            go.actions.write(manifest, paths)
+            extra_inputs.extend([graph_linker, manifest])
+            extra_inputs.extend(graphs.to_list())
+            outputs.append(graph_stats)
+            builder_args.add("-graph_linker", graph_linker)
+            builder_args.add("-graph_manifest", manifest)
+            tool_args.add("-rulesgo-graph-stats", graph_stats)
+        inputs = depset(extra_inputs, transitive = [link_inputs])
         unused_inputs_list = go.actions.declare_file(executable.basename + ".unused_archives", sibling = executable)
         outputs.append(unused_inputs_list)
         builder_args.add("-plan_in", plan)

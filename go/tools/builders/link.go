@@ -58,6 +58,8 @@ func link(args []string) error {
 	// differ when the executable package is below the module root.
 	mainModuleMetadata := flags.String("main_module_metadata", "", "Path to the main module's package_metadata JSON file.")
 	mainImportsPath := flags.String("main_imports", "", "Path to the main archive's own imports manifest.")
+	graphLinker := flags.String("graph_linker", "", "SDK linker with package graph support.")
+	graphManifest := flags.String("graph_manifest", "", "Declared package graph inputs.")
 	planOut := flags.String("plan_out", "", "Write a relocatable importcfg without invoking cmd/link.")
 	planIn := flags.String("plan_in", "", "Read a prepared importcfg.")
 	skipped := flags.String("skipped_archives", "", "Archives omitted from the planned importcfg.")
@@ -216,6 +218,12 @@ func link(args []string) error {
 
 	// generate any additional link options we need
 	goargs := goenv.goTool("link")
+	if *graphLinker != "" {
+		if *graphManifest == "" || *planIn == "" {
+			return fmt.Errorf("package graphs require a manifest and a link plan")
+		}
+		goargs = []string{abs(*graphLinker), "-rulesgo-graphs", *graphManifest}
+	}
 	goargs = append(goargs, "-importcfg", importcfgName)
 
 	parseXdef := func(xdef string) (pkg, name, value string, err error) {
@@ -318,6 +326,15 @@ func link(args []string) error {
 		if err != nil {
 			return err
 		}
+		if *graphManifest != "" {
+			// If an archive is not read, its index is not read either. Only
+			// report sidecars actually declared on this action.
+			manifest, err := os.ReadFile(*graphManifest)
+			if err != nil {
+				return err
+			}
+			data = unusedGraphs(data, manifest)
+		}
 		return os.WriteFile(*unusedInputsPath, data, 0666)
 	}
 	if *unusedInputsPath != "" {
@@ -328,6 +345,19 @@ func link(args []string) error {
 		return writeUnusedInputs(*unusedInputsPath, unused)
 	}
 	return nil
+}
+
+func unusedGraphs(skipped, manifest []byte) []byte {
+	graphs := make(map[string]bool)
+	for _, path := range strings.Split(string(manifest), "\n") {
+		graphs[path] = true
+	}
+	for _, path := range strings.Split(string(skipped), "\n") {
+		if graph := path + ".symgraph"; path != "" && graphs[graph] {
+			skipped = append(skipped, graph+"\n"...)
+		}
+	}
+	return skipped
 }
 
 func writeUnusedInputs(path string, unused []string) error {

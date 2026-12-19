@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+load("//go/private:common.bzl", "GO_TOOLCHAIN_LABEL")
 load(
     "//go/private:context.bzl",
     "validate_nogo",
@@ -179,6 +180,20 @@ def emit_archive(go, source = None, _recompile_suffix = "", recompile_internal_d
     # Custom implementations may keep the original no-return contract.
     go_file = getattr(compiled, "go_file", None) if compiled != None else None
     cgo_objects = getattr(compiled, "cgo_objects", None) if compiled != None else None
+    graph = None
+    if ("go_symbol_graph" in go._ctx.features and
+        "go_symbol_graph" not in go._ctx.disabled_features and
+        getattr(go.toolchain, "_symbol_linker", None)):
+        graph = go.actions.declare_file(out_lib.basename + ".symgraph", sibling = out_lib)
+        go.actions.run(
+            inputs = [out_lib],
+            outputs = [graph],
+            executable = go.toolchain._symbol_linker,
+            arguments = ["-rulesgo-index", out_lib.path, graph.path],
+            mnemonic = "GoSymbolGraph",
+            toolchain = GO_TOOLCHAIN_LABEL,
+        )
+
     data = GoArchiveData(
         # TODO(#2578): reconsider the provider API. There's a lot of redundant
         # information here. Some fields are tuples instead of lists or dicts
@@ -207,6 +222,7 @@ def emit_archive(go, source = None, _recompile_suffix = "", recompile_internal_d
         _clinkopts = tuple(source.clinkopts),
         _package_metadata = getattr(source, "_package_metadata", None),
         _imports = out_imports,
+        _symbol_graph = graph,
 
         # Information on dependencies
         _dep_labels = tuple([d.data.label for d in direct]),

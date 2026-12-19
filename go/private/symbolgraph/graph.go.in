@@ -1,0 +1,282 @@
+// Compiled into cmd/link/internal/loader via overlay.go, Go 1.26.10 only.
+package loader
+
+import (
+	"bytes"
+	"cmd/internal/archive"
+	"cmd/internal/goobj"
+	"cmd/internal/objabi"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+const graphMagic = "RGSG01\n"
+const slow = uint32(1 << 31)
+
+var le = binary.LittleEndian
+
+// Each record uses local object indices. The high bit of an offset means
+// that this symbol requires the original, context-dependent traversal.
+type objectGraph struct {
+	offsets      []uint32
+	edges, iface []goobj.SymRef
+}
+
+func init() {
+	if len(os.Args) == 4 && os.Args[1] == "-rulesgo-index" {
+		if err := indexArchive(os.Args[2], os.Args[3]); err != nil {
+			log.Fatal(err)
+		}
+		os.Exit(0)
+	}
+}
+
+func indexArchive(src, dst string) error {
+	f, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	ar, err := archive.Parse(f, false)
+	if err != nil {
+		return err
+	}
+	data := []byte(graphMagic)
+	for _, entry := range ar.Entries {
+		if entry.Type != archive.EntryGoObj {
+			continue
+		}
+		obj := entry.Obj
+		b := make([]byte, obj.Size)
+		if _, err := f.ReadAt(b, obj.Offset); err != nil {
+			return err
+		}
+		r := goobj.NewReaderFromBytes(b, true)
+		if r == nil {
+			return fmt.Errorf("invalid Go object in %s", src)
+		}
+		g := extractGraph(r)
+		data = le.AppendUint64(data, uint64(obj.Offset))
+		hash := sha256.Sum256(b)
+		data = append(data, hash[:]...)
+		data = le.AppendUint32(data, uint32(len(g.offsets)))
+		data = le.AppendUint32(data, uint32(len(g.edges)))
+		data = le.AppendUint32(data, uint32(len(g.iface)))
+		for _, v := range g.offsets {
+			data = le.AppendUint32(data, v)
+		}
+		for _, list := range [][]goobj.SymRef{g.edges, g.iface} {
+			for _, ref := range list {
+				data = le.AppendUint32(data, ref.PkgIdx)
+				data = le.AppendUint32(data, ref.SymIdx)
+			}
+		}
+	}
+	return os.WriteFile(dst, data, 0666)
+}
+
+func extractGraph(r *goobj.Reader) *objectGraph {
+	n := uint32(r.NSym() + r.NHashed64def() + r.NHasheddef() + r.NNonpkgdef())
+	g := &objectGraph{offsets: make([]uint32, n+1)}
+	for i := 0; i < r.NRefFlags(); i++ {
+		f := r.RefFlags(i)
+		if f.Flag2()&goobj.SymFlagUsedInIface != 0 {
+			g.iface = append(g.iface, f.Sym())
+		}
+	}
+	// Preserve the order of first occurrence for field tracking and dumps.
+	seen := make(map[goobj.SymRef]uint32)
+	add := func(i uint32, s goobj.SymRef) {
+		if seen[s] != i+1 {
+			g.edges = append(g.edges, s)
+			seen[s] = i + 1
+		}
+	}
+symbols:
+	for i := uint32(0); i < n; i++ {
+		start := len(g.edges)
+		g.offsets[i] = uint32(start)
+		s := r.Sym(i)
+		if s.IsGoType() || s.IsPkgInit() {
+			g.offsets[i] |= slow
+			continue
+		}
+		for _, rel := range r.Relocs(i) {
+			t := objabi.RelocType(rel.Type())
+			if t == objabi.R_USETYPE || t == objabi.R_INITORDER {
+				continue
+			}
+			switch t {
+			case objabi.R_METHODOFF, objabi.R_USEIFACE, objabi.R_USEIFACEMETHOD, objabi.R_USENAMEDMETHOD:
+				g.offsets[i] |= slow
+			}
+			if t&objabi.R_WEAK != 0 || g.offsets[i]&slow != 0 {
+				g.offsets[i] |= slow
+				g.edges = g.edges[:start]
+				continue symbols
+			}
+			add(i, rel.Sym())
+		}
+		for _, a := range r.Auxs(i) {
+			if a.Type() != goobj.AuxGotype {
+				add(i, a.Sym())
+			}
+		}
+	}
+	if len(g.edges) >= int(slow) {
+		log.Fatal("symbol graph too large")
+	}
+	g.offsets[n] = uint32(len(g.edges))
+	return g
+}
+
+var manifest = flag.String("rulesgo-graphs", "", "manifest of declared package graph inputs")
+var statsPath = flag.String("rulesgo-graph-stats", "", "symbol graph usage counters")
+var stats struct{ Archives, Objects, Symbols, Edges, Visits, FastVisits, FastEdges, InterfaceRefs int }
+var declared map[string]string
+
+type record struct {
+	hash  [32]byte
+	graph *objectGraph
+}
+
+var loaded = make(map[string]map[int64]record)
+
+func absolute(name string) string {
+	p, err := filepath.Abs(name)
+	if err != nil {
+		log.Fatal(err)
+	}
+	return p
+}
+
+func parseGraph(data []byte) map[int64]record {
+	if !bytes.HasPrefix(data, []byte(graphMagic)) {
+		log.Fatal("bad rules_go graph version")
+	}
+	data = data[len(graphMagic):]
+	records := make(map[int64]record)
+	for len(data) > 0 {
+		if len(data) < 52 {
+			log.Fatal("truncated rules_go graph header")
+		}
+		off := int64(le.Uint64(data))
+		hash := [32]byte(data[8:40])
+		n, e, f := int(le.Uint32(data[40:])), int(le.Uint32(data[44:])), int(le.Uint32(data[48:]))
+		data = data[52:]
+		if n < 1 || e >= int(slow) || 4*n+8*(e+f) > len(data) {
+			log.Fatal("invalid rules_go graph size")
+		}
+		g := &objectGraph{make([]uint32, n), make([]goobj.SymRef, e), make([]goobj.SymRef, f)}
+		var prev uint32
+		for i := range g.offsets {
+			x := le.Uint32(data)
+			data = data[4:]
+			if x&^slow < prev || int(x&^slow) > e {
+				log.Fatal("invalid graph edge span")
+			}
+			g.offsets[i] = x
+			prev = x &^ slow
+		}
+		if g.offsets[0]&^slow != 0 || int(g.offsets[n-1]) != e {
+			log.Fatal("invalid graph endpoints")
+		}
+		for _, list := range [][]goobj.SymRef{g.edges, g.iface} {
+			for i := range list {
+				list[i] = goobj.SymRef{PkgIdx: le.Uint32(data), SymIdx: le.Uint32(data[4:])}
+				data = data[8:]
+			}
+		}
+		if _, dup := records[off]; dup {
+			log.Fatal("duplicate graph object")
+		}
+		records[off] = record{hash, g}
+	}
+	return records
+}
+
+// Do not probe for undeclared files next to the SDK or other archives.
+func loadGraph(name string, offset int64, b []byte, n int) *objectGraph {
+	if *manifest == "" {
+		return nil
+	}
+	if declared == nil {
+		data, err := os.ReadFile(*manifest)
+		if err != nil {
+			log.Fatal(err)
+		}
+		declared = make(map[string]string)
+		for line := range strings.SplitSeq(string(data), "\n") {
+			if line == "" {
+				continue
+			}
+			src, ok := strings.CutSuffix(line, ".symgraph")
+			if !ok {
+				log.Fatal("bad graph manifest")
+			}
+			declared[absolute(src)] = line
+		}
+	}
+	path, ok := declared[absolute(name)]
+	if !ok {
+		return nil
+	}
+	if loaded[path] == nil {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			log.Fatal(err)
+		}
+		loaded[path] = parseGraph(data)
+		stats.Archives++
+	}
+	rec, ok := loaded[path][offset]
+	if !ok || len(rec.graph.offsets) != n+1 || rec.hash != sha256.Sum256(b) {
+		log.Fatalf("object/graph mismatch in %s at %d", path, offset)
+	}
+	stats.Objects++
+	stats.Symbols += n
+	stats.Edges += len(rec.graph.edges)
+	stats.InterfaceRefs += len(rec.graph.iface)
+	return rec.graph
+}
+
+// Only ordinary immutable Go symbols qualify. Symbols rewritten by the
+// linker use the external reader and must see their current relocations.
+func (l *Loader) MarkGraph(i Sym, mark func(Sym, Sym)) bool {
+	stats.Visits++
+	r, li := l.toLocal(i)
+	if l.isExtReader(r) || r.graph == nil {
+		return false
+	}
+	g := r.graph
+	start := g.offsets[li]
+	if start&slow != 0 {
+		return false
+	}
+	edges := g.edges[start : g.offsets[li+1]&^slow]
+	stats.FastVisits++
+	stats.FastEdges += len(edges)
+	for _, ref := range edges {
+		mark(l.resolve(r, ref), i)
+	}
+	return true
+}
+func WriteGraphStats() {
+	if *statsPath == "" {
+		return
+	}
+	b, err := json.Marshal(stats)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := os.WriteFile(*statsPath, append(b, '\n'), 0666); err != nil {
+		log.Fatal(err)
+	}
+}
