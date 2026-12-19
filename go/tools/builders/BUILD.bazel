@@ -3,6 +3,16 @@ load("//go/private:common.bzl", "RULES_GO_STDLIB_PREFIX")
 load("//go/private/rules:transition.bzl", "go_reset_target")
 
 go_test(
+    name = "linkplan_test",
+    size = "small",
+    srcs = [
+        "linkplan_test.go",
+        ":builder_srcs",
+    ],
+    x_defs = {"rulesGoStdlibPrefix": RULES_GO_STDLIB_PREFIX},
+)
+
+go_test(
     name = "pack_test",
     size = "small",
     srcs = [

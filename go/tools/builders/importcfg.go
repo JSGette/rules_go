@@ -153,16 +153,21 @@ func buildImportcfgFileForCompile(imports map[string]*archive, installSuffix, di
 	return filename, nil
 }
 
-func buildImportcfgFileForLink(archives []archive, stdPackageListPath, installSuffix, dir, modinfo string) (string, error) {
+func linkImportcfg(archives []archive, stdPackageListPath, installSuffix, modinfo string, plan *linkPlan) ([]byte, error) {
 	buf := &bytes.Buffer{}
 	goroot, ok := os.LookupEnv("GOROOT")
 	if !ok {
-		return "", errors.New("GOROOT not set")
+		return nil, errors.New("GOROOT not set")
 	}
-	prefix := abs(filepath.Join(goroot, "pkg", installSuffix))
+	prefix := filepath.Join(goroot, "pkg", installSuffix)
+	if plan == nil {
+		prefix = abs(prefix)
+	} else if filepath.IsAbs(prefix) {
+		return nil, fmt.Errorf("link plan requires an execroot-relative GOROOT: %s", prefix)
+	}
 	stdPackageListFile, err := os.Open(stdPackageListPath)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer stdPackageListFile.Close()
 	scanner := bufio.NewScanner(stdPackageListFile)
@@ -174,7 +179,7 @@ func buildImportcfgFileForLink(archives []archive, stdPackageListPath, installSu
 		fmt.Fprintf(buf, "packagefile %s=%s.a\n", line, filepath.Join(prefix, filepath.FromSlash(line)))
 	}
 	if err := scanner.Err(); err != nil {
-		return "", err
+		return nil, err
 	}
 	if modinfo != "" {
 		fmt.Fprintf(buf, "modinfo %q\n", modinfo)
@@ -182,7 +187,7 @@ func buildImportcfgFileForLink(archives []archive, stdPackageListPath, installSu
 	depsSeen := map[string]string{}
 	for _, arc := range archives {
 		if prevLabel, ok := depsSeen[arc.packagePath]; ok {
-			return "", fmt.Errorf(`
+			return nil, fmt.Errorf(`
 package conflict error: %s: multiple copies of package passed to linker:
     %s
     %s
@@ -196,14 +201,41 @@ package with this path is linked.`,
 		// The parsing is incorrect because arrchiveMultiFlag assuming the formatting from
 		// `compilepkg.bzl` but `_format_archive` in `link.bzl` formats differently.
 		depsSeen[arc.packagePath] = arc.importPath
+		if plan != nil {
+			path, err := filepath.Rel(plan.root, arc.file)
+			if err != nil {
+				return nil, err
+			}
+			if strings.ContainsAny(path, "\r\n") {
+				return nil, fmt.Errorf("invalid archive path: %q", path)
+			}
+			// Validate duplicates even for packages absent from the import graph.
+			if !plan.reachable[arc.packagePath] {
+				plan.skipped = append(plan.skipped, path)
+				continue
+			}
+			plan.retained = append(plan.retained, path)
+			arc.file = path
+		}
 		fmt.Fprintf(buf, "packagefile %s=%s\n", arc.packagePath, arc.file)
 	}
+	return buf.Bytes(), nil
+}
+
+// Paths in a cached importcfg must resolve in the consumer's execroot.
+type linkPlan struct {
+	root              string
+	reachable         map[string]bool
+	skipped, retained []string
+}
+
+func writeLinkImportcfg(dir string, cfg []byte) (string, error) {
 	f, err := os.CreateTemp(dir, "importcfg")
 	if err != nil {
 		return "", err
 	}
 	filename := f.Name()
-	if _, err := io.Copy(f, buf); err != nil {
+	if _, err := f.Write(cfg); err != nil {
 		f.Close()
 		os.Remove(filename)
 		return "", err

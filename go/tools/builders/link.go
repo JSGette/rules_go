@@ -58,7 +58,10 @@ func link(args []string) error {
 	// differ when the executable package is below the module root.
 	mainModuleMetadata := flags.String("main_module_metadata", "", "Path to the main module's package_metadata JSON file.")
 	mainImportsPath := flags.String("main_imports", "", "Path to the main archive's own imports manifest.")
-	unusedInputsPath := flags.String("unused_inputs_list", "", "Output list of build-info inputs not read by this link action.")
+	planOut := flags.String("plan_out", "", "Write a relocatable importcfg without invoking cmd/link.")
+	planIn := flags.String("plan_in", "", "Read a prepared importcfg.")
+	skipped := flags.String("skipped_archives", "", "Archives omitted from the planned importcfg.")
+	unusedInputsPath := flags.String("unused_inputs_list", "", "Output list of inputs not read by this link action.")
 	race := flags.Bool("race", false, "Whether race instrumentation is enabled.")
 	msan := flags.Bool("msan", false, "Whether memory sanitizer instrumentation is enabled.")
 	cover := flags.Bool("cover", false, "Whether coverage instrumentation is enabled.")
@@ -149,8 +152,9 @@ func link(args []string) error {
 		}
 		usedBuildInfoInputs = append(usedBuildInfoInputs, usedImports...)
 	}
-	if shouldEmitBuildInfo(*buildmode) {
-		modules, usedInputs, err := reachableModules(*mainImportsPath, packageMetadataFiles, importsFiles)
+	reachable := make(map[string]bool)
+	if *planIn == "" && shouldEmitBuildInfo(*buildmode) {
+		modules, usedInputs, err := collectLinkModules(*mainImportsPath, packageMetadataFiles, importsFiles, reachable)
 		if err != nil {
 			return err
 		}
@@ -173,12 +177,41 @@ func link(args []string) error {
 			modules,
 		)
 	}
-	importcfgName, err := buildImportcfgFileForLink(archives, *packageList, goenv.installSuffix, filepath.Dir(*outFile), modinfo)
-	if err != nil {
-		return err
+	importcfgName := *planIn
+	if *planOut != "" {
+		if *mainImportsPath == "" || *planIn != "" || *skipped == "" {
+			return fmt.Errorf("invalid link plan arguments")
+		}
+		root, err := os.Getwd()
+		if err != nil {
+			return err
+		}
+		plan := &linkPlan{root: root, reachable: reachable, retained: linkInputs}
+		cfg, err := linkImportcfg(archives, *packageList, goenv.installSuffix, modinfo, plan)
+		if err != nil {
+			return err
+		}
+		unused, err := unusedBuildInfoInputs(plan.skipped, plan.retained, nil)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(*planOut, cfg, 0666); err != nil {
+			return err
+		}
+		return writeUnusedInputs(*skipped, unused)
 	}
-	if !goenv.shouldPreserveWorkDir {
-		defer os.Remove(importcfgName)
+	if importcfgName == "" {
+		cfg, err := linkImportcfg(archives, *packageList, goenv.installSuffix, modinfo, nil)
+		if err != nil {
+			return err
+		}
+		importcfgName, err = writeLinkImportcfg(filepath.Dir(*outFile), cfg)
+		if err != nil {
+			return err
+		}
+		if !goenv.shouldPreserveWorkDir {
+			defer os.Remove(importcfgName)
+		}
 	}
 
 	// generate any additional link options we need
@@ -280,21 +313,29 @@ func link(args []string) error {
 		}
 	}
 
+	if *planIn != "" {
+		data, err := os.ReadFile(*skipped)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(*unusedInputsPath, data, 0666)
+	}
 	if *unusedInputsPath != "" {
 		unused, err := unusedBuildInfoInputs(buildInfoInputs, usedBuildInfoInputs, linkInputs)
 		if err != nil {
 			return fmt.Errorf("finding unused build-info inputs: %v", err)
 		}
-		contents := ""
-		if len(unused) > 0 {
-			contents = strings.Join(unused, "\n") + "\n"
-		}
-		if err := os.WriteFile(*unusedInputsPath, []byte(contents), 0666); err != nil {
-			return fmt.Errorf("writing unused build-info inputs: %v", err)
-		}
+		return writeUnusedInputs(*unusedInputsPath, unused)
 	}
-
 	return nil
+}
+
+func writeUnusedInputs(path string, unused []string) error {
+	contents := ""
+	if len(unused) > 0 {
+		contents = strings.Join(unused, "\n") + "\n"
+	}
+	return os.WriteFile(path, []byte(contents), 0666)
 }
 
 func onVersion(version int) (bool, error) {

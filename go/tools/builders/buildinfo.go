@@ -94,6 +94,10 @@ func validSemverIdentifiers(value string, rejectNumericLeadingZero bool) bool {
 // reachableModules also returns the files it read. A package metadata file may
 // describe several packages, so input discovery must track paths, not packages.
 func reachableModules(mainImportsPath string, packageMetadataFiles, importsFiles []string) ([]moduleInfo, []string, error) {
+	return collectLinkModules(mainImportsPath, packageMetadataFiles, importsFiles, make(map[string]bool))
+}
+
+func collectLinkModules(mainImportsPath string, packageMetadataFiles, importsFiles []string, reachable map[string]bool) ([]moduleInfo, []string, error) {
 	metadataPathByPackage, err := parseKeyedPaths(packageMetadataFiles)
 	if err != nil {
 		return nil, nil, err
@@ -104,7 +108,7 @@ func reachableModules(mainImportsPath string, packageMetadataFiles, importsFiles
 	}
 
 	var usedInputs []string
-	reachable := make(map[string]bool)
+
 	var queue []string
 	if mainImportsPath != "" {
 		queue, err = readImportsManifest(mainImportsPath)

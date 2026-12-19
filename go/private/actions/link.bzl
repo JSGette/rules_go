@@ -117,6 +117,18 @@ def emit_link(
     gc_linkopts = gc_linkopts + go.mode.gc_linkopts
     gc_linkopts, extldflags = _extract_extldflags(gc_linkopts, extldflags)
     builder_args = go.builder_args(go, "link")
+
+    # Package import manifests are stable across most Go body edits. Plan
+    # only ordinary Linux links. Split cgo has its own native object plan.
+    plan_link = (
+        "go_link_plan" in go._ctx.features and
+        "go_link_plan" not in go._ctx.disabled_features and
+        go.sdk.goos == "linux" and go.mode.goos == "linux" and
+        go.mode.linkmode == LINKMODE_NORMAL and
+        not split_link and not go.coverage_enabled and
+        not go.mode.race and not go.mode.msan
+    )
+    config_args = go.builder_args(go, "link") if plan_link else builder_args
     tool_args = go.tool_args(go)
 
     # use ar tool from cc toolchain if cc toolchain provides it
@@ -169,7 +181,7 @@ def emit_link(
         transitive = [d.transitive for d in archive.direct],
     )
 
-    builder_args.add_all(arcs, before_each = "-arc", map_each = _format_prelink_archive if split_link else _format_archive)
+    config_args.add_all(arcs, before_each = "-arc", map_each = _format_prelink_archive if split_link else _format_archive)
     all_archive_data = depset(test_archives, transitive = [archive.transitive])
     if split_link:
         builder_args.add("-prelink", prelink.path)
@@ -193,14 +205,14 @@ def emit_link(
             ] + [archive_data._imports for archive_data in test_archives],
             transitive = [getattr(archive, "_buildinfo_link_inputs", depset())],
         )
-        builder_args.add_all(all_archive_data, before_each = "-package_metadata", map_each = _format_package_metadata)
-        builder_args.add_all(
+        config_args.add_all(all_archive_data, before_each = "-package_metadata", map_each = _format_package_metadata)
+        config_args.add_all(
             all_archive_data,
             before_each = "-imports",
             map_each = lambda d: _format_imports(d, archive.data.file),
             allow_closure = True,
         )
-    builder_args.add("-package_list", go.sdk.package_list)
+    config_args.add("-package_list", go.sdk.package_list)
     if go.coverage_enabled:
         builder_args.add("-cover")
 
@@ -244,10 +256,10 @@ def emit_link(
     builder_args.add("-o", executable)
     builder_args.add("-main", getattr(archive.data, "_go_file", archive.data.file) if split_link else archive.data.file)
     if emit_buildinfo:
-        builder_args.add("-main_package_path", buildinfo_main_package_path)
-        builder_args.add("-main_imports", archive.data._imports)
+        config_args.add("-main_package_path", buildinfo_main_package_path)
+        config_args.add("-main_imports", archive.data._imports)
         if buildinfo_module_metadata:
-            builder_args.add("-main_module_metadata", buildinfo_module_metadata)
+            config_args.add("-main_module_metadata", buildinfo_module_metadata)
     builder_args.add("-p", archive.data.importmap)
     tool_args.add_all(gc_linkopts)
     tool_args.add_all(go.toolchain.flags.link)
@@ -260,7 +272,7 @@ def emit_link(
         tool_args.add("-s", "-w")
     tool_args.add_joined("-extldflags", extldflags, join_with = " ")
 
-    inputs_direct = stamp_inputs + [go.sdk.package_list]
+    inputs_direct = stamp_inputs if plan_link else stamp_inputs + [go.sdk.package_list]
     if go.coverage_enabled and go.coverdata:
         inputs_direct.append(go.coverdata.data.file)
     inputs_transitive = [
@@ -286,7 +298,43 @@ def emit_link(
     inputs = depset(transitive = [link_inputs, buildinfo_link_inputs])
     outputs = [prelink] if split_link else [executable]
     unused_inputs_list = None
-    if emit_buildinfo:
+    if plan_link:
+        plan = go.actions.declare_file(executable.basename + ".link.importcfg", sibling = executable)
+        skipped = go.actions.declare_file(executable.basename + ".link.skipped", sibling = executable)
+        config_args.add("-plan_out", plan)
+        config_args.add("-skipped_archives", skipped)
+
+        # Protect any archive that is also a native input, tool or stamp file.
+        # These arguments describe paths only. No object bytes enter the plan.
+        protected = depset(
+            direct = [archive.data.file, go.toolchain._builder] + stamp_inputs,
+            transitive = [
+                go.cc_toolchain_files,
+                go.sdk.tools,
+                go.stdlib.libs,
+                archive.cgo_deps,
+                archive.cgo_link_inputs,
+                go.stdlib.cgo_link_inputs,
+            ],
+        )
+        config_args.add_all(protected, before_each = "-link_input", expand_directories = False)
+        go.actions.run(
+            inputs = depset([go.sdk.package_list], transitive = [buildinfo_link_inputs]),
+            outputs = [plan, skipped],
+            mnemonic = "GoLinkPlan",
+            executable = go.toolchain._builder,
+            arguments = [config_args],
+            env = go.env,
+            toolchain = GO_TOOLCHAIN_LABEL,
+            exec_group = exec_group,
+        )
+        inputs = depset([plan, skipped], transitive = [link_inputs])
+        unused_inputs_list = go.actions.declare_file(executable.basename + ".unused_archives", sibling = executable)
+        outputs.append(unused_inputs_list)
+        builder_args.add("-plan_in", plan)
+        builder_args.add("-skipped_archives", skipped)
+        builder_args.add("-unused_inputs_list", unused_inputs_list)
+    elif emit_buildinfo:
         # reachableModules reads only metadata and imports manifests reachable
         # from the main package. Keep archives, tools, and native inputs even if
         # a custom metadata provider also points at one of those files.
