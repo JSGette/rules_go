@@ -1,5 +1,7 @@
 # Caching local symbol resolution and reachability
 
+[Datadog Agent measurements](REACHABILITY_RESULTS.md) cover execution times, symbol visits and ELF layout.
+
 Use `--features=go_link_reachability` with the Go 1.26.10 Linux amd64 SDK.
 This opts into the import plan and symbol graph paths. Disabling either
 underlying feature explicitly disables this path. The earlier graph-only
