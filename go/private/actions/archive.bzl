@@ -181,7 +181,8 @@ def emit_archive(go, source = None, _recompile_suffix = "", recompile_internal_d
     go_file = getattr(compiled, "go_file", None) if compiled != None else None
     cgo_objects = getattr(compiled, "cgo_objects", None) if compiled != None else None
     graph = None
-    if ("go_symbol_graph" in go._ctx.features and
+    reach = "go_link_reachability" in go._ctx.features and "go_link_reachability" not in go._ctx.disabled_features
+    if ((reach or "go_symbol_graph" in go._ctx.features) and
         "go_symbol_graph" not in go._ctx.disabled_features and
         getattr(go.toolchain, "_symbol_linker", None)):
         graph = go.actions.declare_file(out_lib.basename + ".symgraph", sibling = out_lib)
@@ -189,7 +190,7 @@ def emit_archive(go, source = None, _recompile_suffix = "", recompile_internal_d
             inputs = [out_lib],
             outputs = [graph],
             executable = go.toolchain._symbol_linker,
-            arguments = ["-rulesgo-index", out_lib.path, graph.path],
+            arguments = ["-rulesgo-index-reach" if reach else "-rulesgo-index", out_lib.path, graph.path],
             mnemonic = "GoSymbolGraph",
             toolchain = GO_TOOLCHAIN_LABEL,
         )

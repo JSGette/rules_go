@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import shutil
 import struct
 import subprocess
 import time
@@ -22,7 +23,12 @@ TARGETS = {
     "trace/sampler": ("catalog", "TestNewServiceLookup"),
 }
 MODES = ["base", "plan", "graph"]
-previous = {}
+REACH = os.environ.get("REACH") == "1"
+if REACH:
+    MODES.append("reach")
+REPEATS = 4 if REACH else 3
+previous = {mode: {} for mode in MODES}
+last_snapshot = {}
 noops = DD / "comp/core/telemetry/impl/noops/telemetry.go"
 single = DD / "pkg/trace/sampler/catalog.go"
 tests = {
@@ -47,8 +53,8 @@ def restore():
 
 
 def graph_size(data):
-    """Count indexed definitions and candidate edges in all archive members."""
-    if not data.startswith(b"RGSG01\n"):
+    """Count definitions and stored references (edges or closure members)."""
+    if not data.startswith((b"RGSG01\n", b"RGSG02\n")):
         raise ValueError("unrecognized graph")
     pos = 7
     symbols = edges = 0
@@ -71,7 +77,9 @@ def build(mode, name):
     print(time.strftime("%H:%M:%S"), mode, name, "starting", flush=True)
     with log.open("w") as stream:
         start = time.monotonic()
-        result = subprocess.run(cmd, stdout=stream, stderr=subprocess.STDOUT)
+        result = subprocess.run(
+            cmd, check=False, stdout=stream, stderr=subprocess.STDOUT
+        )
         elapsed = round(time.monotonic() - start, 4)
         (out / (name + ".wall")).write_text(str(elapsed))
     if result.returncode:
@@ -98,14 +106,31 @@ def build(mode, name):
                 if f.get("digest") and f["digest"] != digest:
                     raise RuntimeError(f"BEP digest mismatch {p}")
                 digests[p] = digest
-                if mode == "graph":
+                if mode in ("graph", "reach"):
                     stats[p] = json.loads(
                         Path(str(exe) + ".graph-stats.json").read_text()
                     )
                     if not stats[p]["FastEdges"]:
                         raise ValueError(f"No graph edges consumed for {p}")
+                    if mode == "reach":
+                        if not stats[p]["StdArchives"] or not stats[p]["ClosedRoots"]:
+                            raise ValueError(
+                                f"No stdlib or cached reachability for {p}"
+                            )
+                        # Save one copy per distinct executable for the offline
+                        # layout comparison. This is outside the build timer.
+                        if last_snapshot.get(p) != digest:
+                            target = ROOT / "snapshots" / name / exe.name
+                            target.parent.mkdir(exist_ok=True, parents=True)
+                            shutil.copyfile(exe, target)
+                            last_snapshot[p] = digest
                     paths.update(Path(str(exe) + ".graphs").read_text().splitlines())
-                if name in ("start", "unused3", "single3", "all3"):
+                if name in (
+                    "start",
+                    f"unused{REPEATS}",
+                    f"single{REPEATS}",
+                    f"all{REPEATS}",
+                ):
                     test = TARGETS[
                         p.split("_test_/")[0].rsplit("/", 1)[0].removeprefix("pkg/")
                     ][1]
@@ -130,7 +155,7 @@ def build(mode, name):
         "go": {k: a for k, a in action.items() if k.startswith("Go") and k in counts},
         "sha256": digests,
     }
-    if mode == "graph":
+    if mode in ("graph", "reach"):
         # Outside the timed interval. Compare unique graph files, counting
         # shared dependencies once, even when used by multiple link actions.
         current = {}
@@ -141,7 +166,7 @@ def build(mode, name):
                 len(data),
                 *graph_size(data),
             )
-        same = [p for p in paths if current[p] == previous.get(p)]
+        same = [p for p in paths if current[p] == previous[mode].get(p)]
         row.update(
             stats=stats,
             graphs=len(paths),
@@ -153,15 +178,14 @@ def build(mode, name):
             edges=sum(v[3] for v in current.values()),
             same_edges=sum(current[p][3] for p in same),
         )
-        previous.clear()
-        previous.update(current)
+        previous[mode] = current
     with report.open("a") as out:
         print(json.dumps(row, sort_keys=True), file=out)
     print(time.strftime("%H:%M:%S"), mode, name, elapsed, counts, flush=True)
 
 
-def triplet(name, i):
-    for mode in MODES[i % 3 :] + MODES[: i % 3]:
+def sequence(name, i):
+    for mode in MODES[i % len(MODES) :] + MODES[: i % len(MODES)]:
         build(mode, name)
 
 
@@ -176,23 +200,23 @@ def main():
     )
     for mode in MODES:
         build(mode, "start")
-    for n in range(1, 6):
-        triplet("hot" + str(n), n)
-    for n in range(1, 4):
+    for n in range(1, 5 if REACH else 6):
+        sequence("hot" + str(n), n)
+    for n in range(1, REPEATS + 1):
         edit(noops, "Telemetry is not enabled", "Telemetry is not enabled " + str(n))
-        triplet("unused" + str(n), n)
-    for n in range(1, 4):
+        sequence("unused" + str(n), n)
+    for n in range(1, REPEATS + 1):
         edit(
             single,
             "services in service-rates catalog",
             "services in service-rates catalog " + str(n),
         )
-        triplet("single" + str(n), n + 1)
-    for n in range(1, 4):
+        sequence("single" + str(n), n + 1)
+    for n in range(1, REPEATS + 1):
         for f, test in tests.items():
             head = "func " + test + "(t *testing.T) {"
             edit(f, head, head + '\n\tt.Log("incremental test edit ' + str(n) + '")')
-        triplet("all" + str(n), n + 2)
+        sequence("all" + str(n), n + 2)
 
 
 if __name__ == "__main__":

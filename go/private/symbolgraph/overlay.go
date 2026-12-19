@@ -46,6 +46,8 @@ func main() {
    return
   }`)
 	patch("ld/deadcode.go",
+		"d.wq.push(symIdx)", `if !buildcfg.Experiment.FieldTrack && !*flagDumpDep && d.ldr.MarkClosed(symIdx) { return }
+        d.wq.push(symIdx)`,
 		"func deadcode(ctxt *Link) {", "func deadcode(ctxt *Link) {\n defer loader.WriteGraphStats()",
 		"isgotype := d.ldr.IsGoType(symIdx)", "if d.ldr.MarkGraph(symIdx, d.mark) { continue }\n isgotype := d.ldr.IsGoType(symIdx)")
 	check(json.NewEncoder(os.Stdout).Encode(map[string]any{"Replace": paths}))

@@ -18,7 +18,14 @@ import (
 )
 
 const graphMagic = "RGSG01\n"
-const slow = uint32(1 << 31)
+const (
+	reachMagic = "RGSG02\n"
+	slow       = uint32(1 << 31)
+	closed     = uint32(1 << 30)
+	offsetMask = closed - 1
+	// A package index in a Go object has at most 31 bits.
+	slot = uint32(1 << 31)
+)
 
 var le = binary.LittleEndian
 
@@ -30,15 +37,25 @@ type objectGraph struct {
 }
 
 func init() {
-	if len(os.Args) == 4 && os.Args[1] == "-rulesgo-index" {
-		if err := indexArchive(os.Args[2], os.Args[3]); err != nil {
-			log.Fatal(err)
-		}
-		os.Exit(0)
+	if len(os.Args) != 4 {
+		return
 	}
+	var err error
+	switch os.Args[1] {
+	case "-rulesgo-index", "-rulesgo-index-reach":
+		err = indexArchive(os.Args[2], os.Args[3], os.Args[1] == "-rulesgo-index-reach")
+	case "-rulesgo-index-stdlib":
+		err = indexStdlib(os.Args[2], os.Args[3])
+	default:
+		return
+	}
+	if err != nil {
+		log.Fatal(err)
+	}
+	os.Exit(0)
 }
 
-func indexArchive(src, dst string) error {
+func indexArchive(src, dst string, reach bool) error {
 	f, err := os.Open(src)
 	if err != nil {
 		return err
@@ -49,6 +66,9 @@ func indexArchive(src, dst string) error {
 		return err
 	}
 	data := []byte(graphMagic)
+	if reach {
+		data = []byte(reachMagic)
+	}
 	for _, entry := range ar.Entries {
 		if entry.Type != archive.EntryGoObj {
 			continue
@@ -63,6 +83,9 @@ func indexArchive(src, dst string) error {
 			return fmt.Errorf("invalid Go object in %s", src)
 		}
 		g := extractGraph(r)
+		if reach {
+			g = resolveGraph(r, g)
+		}
 		data = le.AppendUint64(data, uint64(obj.Offset))
 		hash := sha256.Sum256(b)
 		data = append(data, hash[:]...)
@@ -130,7 +153,7 @@ symbols:
 			}
 		}
 	}
-	if len(g.edges) >= int(slow) {
+	if len(g.edges) >= int(closed) {
 		log.Fatal("symbol graph too large")
 	}
 	g.offsets[n] = uint32(len(g.edges))
@@ -139,7 +162,12 @@ symbols:
 
 var manifest = flag.String("rulesgo-graphs", "", "manifest of declared package graph inputs")
 var statsPath = flag.String("rulesgo-graph-stats", "", "symbol graph usage counters")
-var stats struct{ Archives, Objects, Symbols, Edges, Visits, FastVisits, FastEdges, InterfaceRefs int }
+var stats struct {
+	Archives, Objects, Symbols, Edges, Visits, FastVisits, FastEdges, InterfaceRefs                        int
+	StdArchives, ResolvedSlots, DynamicRefs, ClosedRoots, ClosedChildren, ClosedGroups, ChangedDefinitions int
+}
+var stdRoot = flag.String("rulesgo-stdlib-root", "", "stdlib archive tree")
+var stdGraphs = flag.String("rulesgo-stdlib-graphs", "", "stdlib graph tree")
 var declared map[string]string
 
 type record struct {
@@ -158,7 +186,8 @@ func absolute(name string) string {
 }
 
 func parseGraph(data []byte) map[int64]record {
-	if !bytes.HasPrefix(data, []byte(graphMagic)) {
+	v2 := bytes.HasPrefix(data, []byte(reachMagic))
+	if !v2 && !bytes.HasPrefix(data, []byte(graphMagic)) {
 		log.Fatal("bad rules_go graph version")
 	}
 	data = data[len(graphMagic):]
@@ -171,7 +200,7 @@ func parseGraph(data []byte) map[int64]record {
 		hash := [32]byte(data[8:40])
 		n, e, f := int(le.Uint32(data[40:])), int(le.Uint32(data[44:])), int(le.Uint32(data[48:]))
 		data = data[52:]
-		if n < 1 || e >= int(slow) || 4*n+8*(e+f) > len(data) {
+		if n < 1 || e >= int(closed) || 4*n+8*(e+f) > len(data) {
 			log.Fatal("invalid rules_go graph size")
 		}
 		g := &objectGraph{make([]uint32, n), make([]goobj.SymRef, e), make([]goobj.SymRef, f)}
@@ -179,13 +208,13 @@ func parseGraph(data []byte) map[int64]record {
 		for i := range g.offsets {
 			x := le.Uint32(data)
 			data = data[4:]
-			if x&^slow < prev || int(x&^slow) > e {
+			if (x&closed != 0 && (!v2 || x&slow != 0)) || x&offsetMask < prev || int(x&offsetMask) > e {
 				log.Fatal("invalid graph edge span")
 			}
 			g.offsets[i] = x
-			prev = x &^ slow
+			prev = x & offsetMask
 		}
-		if g.offsets[0]&^slow != 0 || int(g.offsets[n-1]) != e {
+		if g.offsets[0]&offsetMask != 0 || int(g.offsets[n-1]) != e {
 			log.Fatal("invalid graph endpoints")
 		}
 		for _, list := range [][]goobj.SymRef{g.edges, g.iface} {
@@ -224,9 +253,20 @@ func loadGraph(name string, offset int64, b []byte, n int) *objectGraph {
 			declared[absolute(src)] = line
 		}
 	}
-	path, ok := declared[absolute(name)]
+	src := absolute(name)
+	path, ok := declared[src]
 	if !ok {
-		return nil
+		if *stdRoot == "" || *stdGraphs == "" {
+			return nil
+		}
+		rel, err := filepath.Rel(absolute(*stdRoot), src)
+		if err != nil || !filepath.IsLocal(rel) || !strings.HasSuffix(rel, ".a") {
+			return nil
+		}
+		path = filepath.Join(*stdGraphs, rel+".symgraph")
+		if loaded[path] == nil {
+			stats.StdArchives++
+		}
 	}
 	if loaded[path] == nil {
 		data, err := os.ReadFile(path)
@@ -257,14 +297,22 @@ func (l *Loader) MarkGraph(i Sym, mark func(Sym, Sym)) bool {
 	}
 	g := r.graph
 	start := g.offsets[li]
-	if start&slow != 0 {
+	// A closed row holds a transitive set, not immediate edges. If
+	// replay was disallowed the stock traversal must read the object.
+	if start&(slow|closed) != 0 {
 		return false
 	}
-	edges := g.edges[start : g.offsets[li+1]&^slow]
+	edges := g.edges[start : g.offsets[li+1]&offsetMask]
 	stats.FastVisits++
 	stats.FastEdges += len(edges)
 	for _, ref := range edges {
-		mark(l.resolve(r, ref), i)
+		if ref.PkgIdx == slot {
+			stats.ResolvedSlots++
+			mark(r.syms[ref.SymIdx], i)
+		} else {
+			stats.DynamicRefs++
+			mark(l.resolve(r, ref), i)
+		}
 	}
 	return true
 }
@@ -279,4 +327,148 @@ func WriteGraphStats() {
 	if err := os.WriteFile(*statsPath, append(b, '\n'), 0666); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// Resolve the four local reference namespaces to stable object slots.
+// Imported packages and builtins still need the current loader's tables.
+func localSlot(r *goobj.Reader, ref goobj.SymRef) goobj.SymRef {
+	switch ref.PkgIdx {
+	case goobj.PkgIdxSelf:
+	case goobj.PkgIdxHashed64:
+		ref.SymIdx += uint32(r.NSym())
+	case goobj.PkgIdxHashed:
+		ref.SymIdx += uint32(r.NSym() + r.NHashed64def())
+	case goobj.PkgIdxNone:
+		ref.SymIdx += uint32(r.NSym() + r.NHashed64def() + r.NHasheddef())
+	default:
+		return ref
+	}
+	ref.PkgIdx = slot
+	return ref
+}
+
+// Bound work and storage even for dense graphs. A closed set may contain
+// cycles. Encountering any exit (including a reference without a definition)
+// or a special symbol discards the entire candidate, never a partial answer.
+func resolveGraph(r *goobj.Reader, g *objectGraph) *objectGraph {
+	for i, ref := range g.edges {
+		g.edges[i] = localSlot(r, ref)
+	}
+	n := uint32(len(g.offsets) - 1)
+	out := &objectGraph{offsets: make([]uint32, n+1), edges: make([]goobj.SymRef, 0, len(g.edges)), iface: g.iface}
+	seen := make([]uint32, n)
+	const limit = 32
+	var queue [limit]uint32
+	for root := uint32(0); root < n; root++ {
+		out.offsets[root] = uint32(len(out.edges))
+		if g.offsets[root]&slow != 0 {
+			out.offsets[root] |= slow
+			continue
+		}
+		queue[0] = root
+		seen[root] = root + 1
+		size := 1
+		ok := true
+	visit:
+		for head := 0; head < size; head++ {
+			i := queue[head]
+			if g.offsets[i]&slow != 0 || r.Sym(i).ReflectMethod() {
+				ok = false
+				break
+			}
+			for _, e := range g.edges[g.offsets[i] : g.offsets[i+1]&offsetMask] {
+				v := e.SymIdx
+				if e.PkgIdx != slot || v >= n {
+					ok = false
+					break visit
+				}
+				if seen[v] == root+1 {
+					continue
+				}
+				if size == limit {
+					ok = false
+					break visit
+				}
+				queue[size] = v
+				size++
+				seen[v] = root + 1
+			}
+		}
+		if ok {
+			out.offsets[root] |= closed
+			for _, v := range queue[1:size] {
+				out.edges = append(out.edges, goobj.SymRef{PkgIdx: slot, SymIdx: v})
+			}
+		} else {
+			out.edges = append(out.edges, g.edges[g.offsets[root]:g.offsets[root+1]&offsetMask]...)
+		}
+		if len(out.edges) >= int(closed) {
+			log.Fatal("reachability index too large")
+		}
+	}
+	out.offsets[n] = uint32(len(out.edges))
+	return out
+}
+
+// Called before pushing a previously unseen symbol onto the deadcode heap.
+// Hash coalescing, duplicate definitions and linker rewrites can change a
+// slot's owner. Validate every member before setting any reachability bits.
+func (l *Loader) MarkClosed(i Sym) bool {
+	r, li := l.toLocal(i)
+	if l.isExtReader(r) || r.graph == nil {
+		return false
+	}
+	g := r.graph
+	start := g.offsets[li]
+	if start&closed == 0 {
+		return false
+	}
+	members := g.edges[start&offsetMask : g.offsets[li+1]&offsetMask]
+	for _, ref := range members {
+		if ref.PkgIdx != slot || ref.SymIdx >= uint32(len(g.offsets)-1) {
+			log.Fatal("invalid closure slot")
+		}
+		s := r.syms[ref.SymIdx]
+		if s == 0 || l.objSyms[s].objidx != r.objidx || l.objSyms[s].s != ref.SymIdx {
+			stats.ChangedDefinitions++
+			return false
+		}
+	}
+	stats.ClosedRoots++
+	if len(members) > 0 {
+		stats.ClosedGroups++
+	}
+	l.SetAttrReachable(i, true)
+	for _, ref := range members {
+		s := r.syms[ref.SymIdx]
+		if !l.AttrReachable(s) {
+			stats.ClosedChildren++
+			l.SetAttrReachable(s, true)
+		}
+	}
+	return true
+}
+
+// GoStdlib publishes a tree artifact. Preserve the relative archive paths so
+// the consumer can open only the graphs for packages it actually imports.
+func indexStdlib(src, dst string) error {
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dst, 0777); err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		in, out := filepath.Join(src, entry.Name()), filepath.Join(dst, entry.Name())
+		if entry.IsDir() {
+			err = indexStdlib(in, out)
+		} else if strings.HasSuffix(in, ".a") {
+			err = indexArchive(in, out+".symgraph", true)
+		}
+		if err != nil {
+			return fmt.Errorf("%s: %w", in, err)
+		}
+	}
+	return nil
 }

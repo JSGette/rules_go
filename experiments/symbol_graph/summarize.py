@@ -10,6 +10,9 @@ modes = ("base", "plan", "graph")
 groups = {"start": 1, "hot": 5, "unused": 3, "single": 3, "all": 3}
 root = Path(sys.argv[1])
 rows = [json.loads(line) for line in (root / "times.jsonl").read_text().splitlines()]
+if any(r["mode"] == "reach" for r in rows):
+    modes = (*modes, "reach")
+    groups.update(hot=4, unused=4, single=4, all=4)
 index = {(r["mode"], r["name"]): r for r in rows}
 assert len(rows) == len(index) == sum(groups.values()) * len(modes)
 matched = 0
@@ -24,7 +27,9 @@ for kind, n in groups.items():
             matched += len(hashes)
         if last:
             changed = [p for p, v in hashes.items() if last[p] != v]
-            assert len(changed) == dict(hot=0, unused=0, single=1, all=6)[kind], (
+            assert (
+                len(changed) == {"hot": 0, "unused": 0, "single": 1, "all": 6}[kind]
+            ), (
                 step,
                 changed,
             )
@@ -57,9 +62,11 @@ for r in rows:
             compiled=a.get("GoCompilePkg", 0) + a.get("GoCompilePkgExternal", 0),
             plans=a.get("GoLinkPlan", 0),
             indexed=a.get("GoSymbolGraph", 0),
+            std_graphs=a.get("GoStdlibGraph", 0),
             links=a.get("GoLink", 0),
             link_cpu_s=cpu(r, "GoLink"),
             graph_cpu_s=cpu(r, "GoSymbolGraph"),
+            combined_cpu_s=cpu(r, "GoLink", "GoSymbolGraph", "GoStdlibGraph"),
             **{
                 k: r.get(k, "")
                 for k in (
@@ -82,11 +89,13 @@ with (root / "measurements.csv").open("w") as f:
 
 with (root / "counters.csv").open("w") as f:
     w = csv.writer(f)
-    fields = list(next(iter(index["graph", "start"]["stats"].values())))
-    w.writerow(["snapshot", "target", *fields])
+    fields = sorted({k for r in rows for c in r.get("stats", {}).values() for k in c})
+    w.writerow(["mode", "snapshot", "target", *fields])
     for r in rows:
         for path, c in r.get("stats", {}).items():
-            w.writerow([r["name"], Path(path).name, *(c[k] for k in fields)])
+            w.writerow(
+                [r["mode"], r["name"], Path(path).name, *(c.get(k, "") for k in fields)]
+            )
 
 summary = {}
 for group in groups:

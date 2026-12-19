@@ -153,7 +153,23 @@ def _build_stdlib(go):
         execution_requirements = _stdlib_execution_requirements(go),
     )
     list_json, cache_dir = _build_stdlib_list_json(go)
+
+    # Like GoStdlib, one tree action per standard library configuration.
+    # It runs only if a reachability-enabled GoLink requests the result.
+    std_graphs = None
+    graph_linker = getattr(go.toolchain, "_symbol_linker", None)
+    if graph_linker and go.mode.goos == "linux" and go.mode.goarch == "amd64":
+        std_graphs = go.declare_directory(go, path = "stdlib.symgraphs")
+        go.actions.run(
+            inputs = [pkg],
+            outputs = [std_graphs],
+            executable = graph_linker,
+            arguments = ["-rulesgo-index-stdlib", pkg.path, std_graphs.path],
+            mnemonic = "GoStdlibGraph",
+            toolchain = GO_TOOLCHAIN_LABEL,
+        )
     return GoStdLib(
+        _symbol_graphs = std_graphs,
         _list_json = list_json,
         # runtime/cgo records CGO_LDFLAGS from this configuration in its
         # package metadata. Keep the matching C++ toolchain files available

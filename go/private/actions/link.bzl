@@ -121,8 +121,9 @@ def emit_link(
     # Package import manifests are stable across most Go body edits. Plan
     # only ordinary Linux links. Split cgo has its own native object plan.
     graph_linker = getattr(go.toolchain, "_symbol_linker", None)
+    reach = "go_link_reachability" in go._ctx.features and "go_link_reachability" not in go._ctx.disabled_features
     graph_link = (
-        "go_symbol_graph" in go._ctx.features and
+        (reach or "go_symbol_graph" in go._ctx.features) and
         "go_symbol_graph" not in go._ctx.disabled_features and
         graph_linker != None and go.mode.goarch == "amd64"
     )
@@ -349,6 +350,11 @@ def emit_link(
             builder_args.add("-graph_linker", graph_linker)
             builder_args.add("-graph_manifest", manifest)
             tool_args.add("-rulesgo-graph-stats", graph_stats)
+            std_graphs = getattr(go.stdlib, "_symbol_graphs", None)
+            if reach and std_graphs:
+                extra_inputs.append(std_graphs)
+                tool_args.add("-rulesgo-stdlib-root", go.stdlib.root_file.path)
+                tool_args.add("-rulesgo-stdlib-graphs", std_graphs.path)
         inputs = depset(extra_inputs, transitive = [link_inputs])
         unused_inputs_list = go.actions.declare_file(executable.basename + ".unused_archives", sibling = executable)
         outputs.append(unused_inputs_list)

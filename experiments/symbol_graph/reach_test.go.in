@@ -1,0 +1,79 @@
+// Compiled as an internal loader test by smoke.sh with the same SDK overlay.
+package loader
+
+import (
+	"cmd/internal/archive"
+	"cmd/internal/goobj"
+	"os"
+	"testing"
+)
+
+func TestRulesGoReachability(t *testing.T) {
+	f, err := os.Open(os.Getenv("GRAPH_TEST_ARCHIVE"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	ar, err := archive.Parse(f, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r *goobj.Reader
+	for _, e := range ar.Entries {
+		if e.Type != archive.EntryGoObj {
+			continue
+		}
+		b := make([]byte, e.Obj.Size)
+		if _, err := f.ReadAt(b, e.Obj.Offset); err != nil {
+			t.Fatal(err)
+		}
+		r = goobj.NewReaderFromBytes(b, true)
+		break
+	}
+	if r == nil || r.NSym() < 40 {
+		t.Fatal("need the smoke test's compiler object")
+	}
+	// Shape the edges explicitly. This avoids depending on optimization choices
+	// such as constant folding and recording globals in DWARF metadata.
+	edge := func(i uint32) goobj.SymRef { return goobj.SymRef{PkgIdx: goobj.PkgIdxSelf, SymIdx: i} }
+	for i := uint32(0); i < 3; i++ {
+		if r.Sym(i).ReflectMethod() {
+			t.Fatal("unexpected reflect marker")
+		}
+	}
+	g := resolveGraph(r, &objectGraph{offsets: []uint32{0, 1, 2, 3}, edges: []goobj.SymRef{edge(1), edge(2), edge(0)}})
+	if g.offsets[0] != closed || g.offsets[1] != closed|2 {
+		t.Fatal("cycle not closed")
+	}
+	obj := &oReader{objidx: 2, syms: []Sym{1, 2, 3}, graph: g}
+	l := &Loader{objs: []*oReader{nil, nil, obj}, objSyms: []objSym{{}, {2, 0}, {2, 1}, {2, 2}}}
+	l.InitReachable()
+	// A single remapped descendant invalidates the entire precomputed set.
+	l.objSyms[3].objidx = 1
+	if l.MarkClosed(1) || l.AttrReachable(1) || l.AttrReachable(2) || l.AttrReachable(3) {
+		t.Fatal("partially replayed stale closure")
+	}
+	l.objSyms[3].objidx = 2
+	if !l.MarkClosed(1) || !l.AttrReachable(1) || !l.AttrReachable(2) || !l.AttrReachable(3) {
+		t.Fatal("missed transitive child")
+	}
+	for _, input := range []*objectGraph{
+		{offsets: []uint32{0, 1, slow | 2, 2}, edges: []goobj.SymRef{edge(1), edge(2)}},
+		{offsets: []uint32{0, 1, 2}, edges: []goobj.SymRef{edge(1), {PkgIdx: 1, SymIdx: 0}}},
+		{offsets: []uint32{0, 1}, edges: []goobj.SymRef{edge(9)}},
+	} {
+		got := resolveGraph(r, input)
+		if got.offsets[0]&closed != 0 || got.edges[0].PkgIdx != slot {
+			t.Fatal("lost fallback for open component")
+		}
+	}
+	chain := &objectGraph{offsets: make([]uint32, 34)}
+	for i := uint32(0); i < 32; i++ {
+		chain.edges = append(chain.edges, edge(i+1))
+		chain.offsets[i+1] = i + 1
+	}
+	chain.offsets[33] = 32
+	if resolveGraph(r, chain).offsets[0]&closed != 0 {
+		t.Fatal("oversized closure accepted")
+	}
+}
