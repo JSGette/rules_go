@@ -37,6 +37,10 @@ type textMask struct {
 func init() {
 	var err error
 	switch {
+	case len(os.Args) == 6 && os.Args[1] == "-rulesgo-make-template":
+		err = makeTemplate(os.Args[2], os.Args[3], os.Args[4], os.Args[5])
+	case len(os.Args) == 5 && os.Args[1] == "-rulesgo-fill":
+		err = fillTemplate(os.Args[2], os.Args[3], os.Args[4])
 	case len(os.Args) == 4 && os.Args[1] == "-rulesgo-compact":
 		var data []byte
 		data, err = compactShape(os.Args[2])
@@ -72,6 +76,10 @@ func eligibleText(s *goobj.Sym, n int) bool {
 // byte-for-byte, including relocation targets, sizes, addends, flags, method
 // tables, references, type data, debug data and foreign members.
 func readShape(path string) ([]byte, []textRange, error) {
+	return readText(path, false)
+}
+
+func readText(path string, template bool) ([]byte, []textRange, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, nil, err
@@ -102,9 +110,15 @@ func readShape(path string) ([]byte, []textRange, error) {
 				continue
 			}
 			span := textRange{e.Obj.Offset, i, int(e.Obj.Offset) + off, n}
-			spans = append(spans, span)
-			clear(obj[off : off+n])
+			if template {
+				spans = instructionSpans(r, span, spans)
+			} else {
+				spans = append(spans, span)
+			}
 		}
+	}
+	for _, t := range spans {
+		clear(data[t.Start : t.Start+t.Size])
 	}
 	return data, spans, nil
 }
@@ -146,6 +160,9 @@ func remap(plan, shapePlan, projectedPlan string, files map[string]*archiveMappi
 	}
 	if err := writeLines(shapePlan, shapes); err != nil {
 		return err
+	}
+	if projectedPlan == "" {
+		return nil
 	}
 	return writeLines(projectedPlan, projects)
 }

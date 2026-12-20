@@ -81,7 +81,7 @@ func applyRel32(text []byte, b []byte, index int, touched []byte) error {
 }
 
 // Never modify a Bazel input, even under the local execution strategy.
-func patchGoObject(input, output string, patches []string) error {
+func patchGoObject(input, output string, patches []string, fill string) error {
 	data, err := os.ReadFile(input)
 	if err != nil {
 		return err
@@ -96,6 +96,16 @@ func patchGoObject(input, output string, patches []string) error {
 		return fmt.Errorf("invalid Go object text section")
 	}
 	text := data[sec.Offset : sec.Offset+sec.Size]
+	if fill != "" {
+		b, err := os.ReadFile(fill)
+		if err != nil {
+			return err
+		}
+		if err = applyInstructions(text, b); err != nil {
+			return err
+		}
+		return os.WriteFile(output, data, 0600)
+	}
 	touched := make([]byte, (len(text)+7)/8)
 	for i, path := range patches {
 		b, err := os.ReadFile(path)
@@ -107,4 +117,32 @@ func patchGoObject(input, output string, patches []string) error {
 		}
 	}
 	return os.WriteFile(output, data, 0600)
+}
+
+// RGT1 records are sorted by go.o .text offset. Only zero holes can be
+// filled. The SDK has already written all relocation fields.
+func applyInstructions(text, b []byte) error {
+	if len(b) < 4 || string(b[:4]) != "RGT1" {
+		return fmt.Errorf("invalid instruction patch")
+	}
+	var next uint64
+	for b = b[4:]; len(b) > 0; {
+		if len(b) < 8 {
+			return fmt.Errorf("short instruction patch")
+		}
+		off, n := uint64(binary.LittleEndian.Uint32(b)), uint64(binary.LittleEndian.Uint32(b[4:]))
+		b = b[8:]
+		if n == 0 || off < next || off+n > uint64(len(text)) || n > uint64(len(b)) {
+			return fmt.Errorf("invalid instruction span at %#x", off)
+		}
+		next = off + n
+		for _, v := range text[off:next] {
+			if v != 0 {
+				return fmt.Errorf("nonzero instruction template at %#x", off)
+			}
+		}
+		copy(text[off:next], b[:n])
+		b = b[n:]
+	}
+	return nil
 }

@@ -403,7 +403,7 @@ func prelinkDecode(value, tree, root, output string) (string, error) {
 	return value, nil
 }
 
-func runPrelink(e *env, args []string, tree string, nativeObjects []string, contentBuildID, deferred bool) error {
+func runPrelink(e *env, args []string, tree string, nativeObjects []string, contentBuildID, deferred, template bool) error {
 	old, hadOld := os.LookupEnv(prelinkCaptureEnv)
 	if err := os.Setenv(prelinkCaptureEnv, tree); err != nil {
 		return err
@@ -445,6 +445,8 @@ func runPrelink(e *env, args []string, tree string, nativeObjects []string, cont
 	plan := prelinkPlan{Version: 1, SDK: runtime.Version(), NativeInsertIndex: insert, ContentBuildID: contentBuildID}
 	if deferred {
 		plan.Version = 2
+	} else if template {
+		plan.Version = 3
 	}
 	plan.Compiler, err = prelinkEncode(receipt.Compiler, tree, root)
 	if err != nil {
@@ -492,6 +494,7 @@ func hostlink(args []string) error {
 	flags := flag.NewFlagSet("hostlink", flag.ContinueOnError)
 	e := envFlags(flags)
 	tree := flags.String("prelink", "", "Input prelink tree.")
+	fill := flags.String("template_patch", "", "Live instruction bytes for a Go object template.")
 	var patches multiFlag
 	flags.Var(&patches, "reloc_patch", "Deferred Go text patch in shard order.")
 	output := flags.String("o", "", "Output executable.")
@@ -512,9 +515,10 @@ func hostlink(args []string) error {
 	if err := readCgoJSON(filepath.Join(*tree, prelinkPlanName), &plan); err != nil {
 		return err
 	}
-	ordinary := plan.Version == 1 && len(patches) == 0
-	deferred := plan.Version == 2 && len(patches) == relocShards && plan.SDK == "go1.26.10"
-	if (!ordinary && !deferred) || plan.NativeInsertIndex < 0 || plan.NativeInsertIndex > len(plan.Args) {
+	ordinary := plan.Version == 1 && len(patches) == 0 && *fill == ""
+	template := plan.Version == 3 && *fill != "" && len(patches) == 0 && plan.SDK == "go1.26.10"
+	deferred := *fill == "" && plan.Version == 2 && len(patches) == relocShards && plan.SDK == "go1.26.10"
+	if (!ordinary && !deferred && !template) || plan.NativeInsertIndex < 0 || plan.NativeInsertIndex > len(plan.Args) {
 		return fmt.Errorf("unsupported or invalid prelink recipe")
 	}
 	if err := validatePrelinkSDKVersions(runtime.Version(), plan.SDK); err != nil {
@@ -526,14 +530,14 @@ func hostlink(args []string) error {
 		return err
 	}
 	var patched string
-	if len(patches) != 0 {
+	if len(patches) != 0 || template {
 		dir, err := os.MkdirTemp(filepath.Dir(*output), ".relocated-*")
 		if err != nil {
 			return err
 		}
 		defer os.RemoveAll(dir)
 		patched = filepath.Join(dir, "go.o")
-		if err := patchGoObject(filepath.Join(*tree, "go.o"), patched, patches); err != nil {
+		if err := patchGoObject(filepath.Join(*tree, "go.o"), patched, patches, *fill); err != nil {
 			return err
 		}
 	}

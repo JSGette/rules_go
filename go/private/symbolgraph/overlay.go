@@ -23,6 +23,7 @@ func main() {
 	paths := map[string]string{filepath.Join(internal, "loader/rulesgo_graph.go"): graph}
 	paths[filepath.Join(internal, "loader/rulesgo_cpu_linux.go")] = filepath.Join(filepath.Dir(graph), "cpu_linux.go.in")
 	paths[filepath.Join(internal, "loader/rulesgo_compact.go")] = filepath.Join(filepath.Dir(graph), "compact.go.in")
+	paths[filepath.Join(internal, "loader/rulesgo_template.go")] = filepath.Join(filepath.Dir(graph), "template.go.in")
 	paths[filepath.Join(internal, "loader/rulesgo_prune.go")] = filepath.Join(filepath.Dir(graph), "prune.go.in")
 	paths[filepath.Join(internal, "loader/rulesgo_load.go")] = filepath.Join(filepath.Dir(graph), "load.go.in")
 	paths[filepath.Join(internal, "ld/rulesgo_slots.go")] = filepath.Join(filepath.Dir(graph), "slots.go.in")
@@ -67,7 +68,7 @@ func main() {
 		"l.outer = make([]Sym, l.NSym(), l.NSym()+1000)", `l.outer = make([]Sym, l.NSym(), l.NSym()+1000)
          finishLoad.write(l)`,
 		"roObject, readonly, err := f.Slice", "graphOffset := f.Offset()\n roObject, readonly, err := f.Slice",
-		"l.addObj(lib.Pkg, or)", "if *reachOutput!=\"\" || *loadIndexPath!=\"\" { or.loadFile=f.File().Name(); or.loadOffset=graphOffset }\n or.graph = loadGraph(f.File().Name(),graphOffset,roObject,or.NAlldef())\n l.addObj(lib.Pkg, or)",
+		"l.addObj(lib.Pkg, or)", "if *templateSource!=\"\" || *reachOutput!=\"\" || *loadIndexPath!=\"\" { or.loadFile=f.File().Name(); or.loadOffset=graphOffset }\n or.graph = loadGraph(f.File().Name(),graphOffset,roObject,or.NAlldef())\n l.addObj(lib.Pkg, or)",
 		"// load flags of package refs", `// load flags of package refs
   if r.graph != nil {
    for _, ref := range r.graph.iface { l.SetAttrUsedInIface(l.resolve(r,ref),true) }
@@ -105,6 +106,6 @@ func main() {
             Exit(0)
         }`,
 
-		"asmb(ctxt)\n\texitIfErrors()", "initTextCache(ctxt)\n initRel32(ctxt)\n asmb(ctxt)\n exitIfErrors()\n finishRel32(ctxt)\n finishTextCache(ctxt)")
+		"asmb(ctxt)\n\texitIfErrors()", "ctxt.loader.WriteTemplate(ctxt.Textp)\n initTextCache(ctxt)\n initRel32(ctxt)\n asmb(ctxt)\n exitIfErrors()\n finishRel32(ctxt)\n finishTextCache(ctxt)")
 	check(json.NewEncoder(os.Stdout).Encode(map[string]any{"Replace": paths}))
 }

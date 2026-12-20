@@ -37,15 +37,35 @@ check_sample 101
 cp projected.a baseline
 cp shape.a original
 cp mask.json oldmask
+# A fixed-size edit in live text changes only the payload. A dead edit
+# leaves even the payload alone. A stale layout must never be accepted.
+template_sample(){
+ ./graphlink -rulesgo-make-template lib.a tpl.a sample.cfg tpl.cfg
+ ./graphlink -o scratch -importcfg tpl.cfg -rulesgo-template tpl.a -rulesgo-layout layout.json driver.a
+ ./graphlink -rulesgo-fill lib.a layout.json fill
+}
+template_sample
+cp tpl.a first.tpl
+cp layout.json first.layout
+cp fill first.fill
+
 sed -i 's/201/202/' lib.go
 compile_sample
 cmp shape.a original
 check_sample 101
 cmp projected.a baseline
+template_sample
+cmp first.tpl tpl.a
+cmp first.layout layout.json
+cmp first.fill fill
 sed -i 's/101/102/' lib.go
 compile_sample
 cmp shape.a original
 check_sample 102
+template_sample
+cmp first.tpl tpl.a
+cmp first.layout layout.json
+! cmp -s first.fill fill || exit 1
 ! cmp -s projected.a baseline || exit 1
 # A new caller makes the previously dead function live.
 sed -i 's/sample.First/sample.Spare/' driver.go
@@ -57,6 +77,9 @@ sed -i 's/return 202/return First()+1/' lib.go
 compile_sample
 if ./graphlink -rulesgo-project lib.a mask.json projected.a 2>error; then exit 1;fi
 grep -q 'stale reachability mask' error
+if ./graphlink -rulesgo-fill lib.a first.layout fill 2>error; then exit 1;fi
+grep -q 'stale text layout' error
+printf 'instruction template PASS\n'
 reach_sample
 check_sample 103
 printf 'prune PASS\n'

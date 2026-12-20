@@ -1,0 +1,171 @@
+// Compiled into cmd/link/internal/loader by the Go 1.26.10 overlay.
+package loader
+
+import (
+	"cmd/internal/goobj"
+	"cmd/internal/objabi"
+	"cmd/link/internal/sym"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"sort"
+)
+
+var (
+	templateSource = flag.String("rulesgo-template", "", "archive with deferred instruction bytes")
+	templateLayout = flag.String("rulesgo-layout", "", "write live instruction placements")
+)
+
+type placement struct {
+	Index  int   // ordinal in the canonical list of archive spans
+	Offset int64 // relative to go.o .text
+}
+
+type textLayout struct {
+	Shape      string
+	Candidates int
+	Live       []placement
+}
+
+// Only leave holes outside known relocation fields. Preserve the opcode
+// prefix that amd64 can inspect for PC-relative references. An unsupported
+// write keeps the *whole* function in the key.
+func instructionSpans(r *goobj.Reader, t textRange, spans []textRange) []textRange {
+	mark, next := len(spans), 0
+	gap := func(end int) {
+		if end > next {
+			spans = append(spans, textRange{t.Member, t.Local, t.Start + next, end - next})
+		}
+	}
+	for _, rel := range r.Relocs(t.Local) {
+		if rel.Siz() == 0 {
+			continue
+		}
+		off := int(rel.Off())
+		kind := objabi.RelocType(rel.Type())
+		if (kind != objabi.R_CALL && kind != objabi.R_PCREL) || rel.Siz() != 4 || off < next || off > t.Size-4 {
+			return spans[:mark]
+		}
+		gap(off - 3)
+		next = off + 4
+	}
+	gap(t.Size)
+	return spans
+}
+
+func makeTemplate(src, dst, plan, mapped string) error {
+	data, _, err := readText(src, true)
+	if err != nil {
+		return err
+	}
+	f := &archiveMapping{Shape: dst}
+	if err = remap(plan, mapped, "", map[string]*archiveMapping{src: f}); err != nil {
+		return err
+	}
+	if !f.Active {
+		return fmt.Errorf("template archive missing from import plan: %s", src)
+	}
+	return os.WriteFile(dst, data, 0666)
+}
+
+// Use exactly the SDK's own reachability and layout. Never infer addresses
+// from symbol names, which can be duplicated, rewritten or stripped.
+func (l *Loader) WriteTemplate(text []Sym) {
+	if *templateSource == "" && *templateLayout == "" {
+		return
+	}
+	data, spans, err := readText(*templateSource, true)
+	if err != nil {
+		log.Fatal(err)
+	}
+	members := map[int64]*oReader{}
+	for _, r := range l.objs[goObjStart:] {
+		if absolute(r.loadFile) != absolute(*templateSource) {
+			continue
+		}
+		if members[r.loadOffset] != nil {
+			log.Fatal("ambiguous template member")
+		}
+		members[r.loadOffset] = r
+	}
+	layout := textLayout{Shape: fmt.Sprintf("%x", sha256.Sum256(data)), Candidates: len(spans)}
+	pending := map[Sym]bool{}
+	for i, t := range spans {
+		r := members[t.Member]
+		if r == nil || int(t.Local) >= len(r.syms) {
+			log.Fatal("missing template member")
+		}
+		s := r.syms[t.Local]
+		if s == 0 || l.objSyms[s] != (objSym{r.objidx, t.Local}) {
+			log.Fatal("ambiguous template symbol")
+		}
+		if !l.AttrReachable(s) {
+			continue
+		}
+		sect := l.SymSect(s)
+		delta := t.Start - int(t.Member) - int(r.DataOff(t.Local))
+		if l.SymType(s) != sym.STEXT || l.IsGeneratedSym(s) || l.OuterSym(s) != 0 || sect == nil || sect.Name != ".text" || delta < 0 || int64(delta+t.Size) > l.SymSize(s) {
+			log.Fatalf("unsupported template symbol %s", l.SymName(s))
+		}
+		off := l.SymValue(s) - int64(sect.Vaddr) + int64(delta)
+		layout.Live = append(layout.Live, placement{i, off})
+		pending[s] = true
+	}
+	for _, s := range text {
+		delete(pending, s)
+	}
+	if len(pending) > 0 {
+		log.Fatal("missing live text in template")
+	}
+	sort.Slice(layout.Live, func(i, j int) bool { return layout.Live[i].Offset < layout.Live[j].Offset })
+	b, err := json.Marshal(layout)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err = os.WriteFile(*templateLayout, b, 0666); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// The patch contains live bytes only. Dead edits therefore leave the
+// host action key alone, even though this small action runs again.
+func fillTemplate(src, path, output string) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var layout textLayout
+	if err = json.Unmarshal(b, &layout); err != nil {
+		return err
+	}
+	shape, spans, err := readText(src, true)
+	if err != nil {
+		return err
+	}
+	if fmt.Sprintf("%x", sha256.Sum256(shape)) != layout.Shape || len(spans) != layout.Candidates {
+		return fmt.Errorf("stale text layout")
+	}
+	raw, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	out := []byte("RGT1")
+	var next int64
+	seen := make([]bool, len(spans))
+	for _, p := range layout.Live {
+		if p.Index < 0 || p.Index >= len(spans) || seen[p.Index] || p.Offset < next || p.Offset > 1<<32-1 {
+			return fmt.Errorf("invalid placement")
+		}
+		seen[p.Index] = true
+		t := spans[p.Index]
+		next = p.Offset + int64(t.Size)
+		out = binary.LittleEndian.AppendUint32(out, uint32(p.Offset))
+		out = binary.LittleEndian.AppendUint32(out, uint32(t.Size))
+		out = append(out, raw[t.Start:t.Start+t.Size]...)
+	}
+	return os.WriteFile(output, out, 0666)
+}

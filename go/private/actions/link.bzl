@@ -141,8 +141,10 @@ def emit_link(
         not go.mode.pure and not go.mode.strip and not go.static_link and
         not any([opt.startswith("-compressdwarf") or opt.startswith("--compressdwarf") or opt in ["-w", "-s"] for opt in gc_linkopts])
     )
-    relocs = (
-        "go_link_relocs" in go._ctx.features and "go_link_relocs" not in go._ctx.disabled_features and
+    template = "go_link_template" in go._ctx.features and "go_link_template" not in go._ctx.disabled_features and len(test_archives) == 1
+    relocs = "go_link_relocs" in go._ctx.features and "go_link_relocs" not in go._ctx.disabled_features
+    external_plan = (
+        (template or relocs) and
         "go_link_plan" not in go._ctx.disabled_features and
         graph_linker != None and go.sdk.version == "1.26.10" and
         go.sdk.goos == "linux" and go.sdk.goarch == "amd64" and
@@ -151,24 +153,30 @@ def emit_link(
         not go.mode.pure and not go.mode.race and not go.mode.msan and
         not go.coverage_enabled and not go.static_link and not split_link
     )
-    if relocs and (dwarf or graph_link or getattr(go._ctx.file, "link_seed", None) or "go_link_save" in go._ctx.features):
-        fail("go_link_relocs requires ordinary archives without graph, DWARF or seed features")
-    prelink = go.declare_directory(go, path = executable.basename + ".prelink") if split_link or relocs else None
+    template = template and external_plan
+    relocs = relocs and external_plan
+    if template and relocs:
+        fail("go_link_template and go_link_relocs cannot be combined")
+    if external_plan and (dwarf or graph_link or getattr(go._ctx.file, "link_seed", None) or "go_link_save" in go._ctx.features):
+        fail("external plans require ordinary archives without graph, DWARF or seed features")
+    prelink = go.declare_directory(go, path = executable.basename + ".prelink") if split_link or external_plan else None
     replay = "go_link_replay" in go._ctx.features and "go_link_replay" not in go._ctx.disabled_features
     load_index = getattr(go.stdlib, "_replay_index" if replay else "_load_index", None)
     load_enabled = "go_link_load" in go._ctx.features and "go_link_load" not in go._ctx.disabled_features
     load_control = "go_link_load_control" in go._ctx.features and "go_link_load_control" not in go._ctx.disabled_features
     measure_load = (replay or load_enabled or load_control) and load_index != None and graph_linker != None and go.sdk.version == "1.26.10" and go.mode.goarch == "amd64"
+    if template and (fragments or measure_load):
+        fail("go_link_template requires ordinary text layout and object loading")
     compact = "go_link_prune_compact" in go._ctx.features and "go_link_prune_compact" not in go._ctx.disabled_features
     local_prune = compact or ("go_link_prune_local" in go._ctx.features and "go_link_prune_local" not in go._ctx.disabled_features)
     prune = (
         (local_prune or ("go_link_prune" in go._ctx.features and "go_link_prune" not in go._ctx.disabled_features)) and
         graph_linker != None and go.sdk.version == "1.26.10" and
         go.mode.goarch == "amd64" and go.sdk.goarch == "amd64" and
-        not (split_link or relocs or dwarf or graph_link or fragments or measure_load)
+        not (split_link or external_plan or dwarf or graph_link or fragments or measure_load)
     )
     plan_link = (
-        (prune or measure_load or relocs or graph_link or fragments or dwarf or "go_link_plan" in go._ctx.features) and
+        (prune or measure_load or external_plan or graph_link or fragments or dwarf or "go_link_plan" in go._ctx.features) and
         "go_link_plan" not in go._ctx.disabled_features and
         go.sdk.goos == "linux" and go.mode.goos == "linux" and
         go.mode.linkmode == LINKMODE_NORMAL and
@@ -214,7 +222,7 @@ def emit_link(
     else:
         extld = extld_from_cc_toolchain(go)
         tool_args.add_all(extld)
-        if extld and (split_link or relocs or
+        if extld and (split_link or external_plan or
                       go.static_link or
                       go.mode.race or
                       go.mode.linkmode != LINKMODE_NORMAL or
@@ -382,6 +390,7 @@ def emit_link(
         buildinfo_link_inputs = depset([buildinfo_module_metadata], transitive = [buildinfo_link_inputs])
     inputs = depset(transitive = [link_inputs, buildinfo_link_inputs])
     patches = []
+    fill = None
     outputs = [prelink] if prelink else [link_output] + sections
     unused_inputs_list = None
     link_args = [builder_args]
@@ -427,10 +436,11 @@ def emit_link(
                 extra_inputs.append(load_index)
                 tool_args.add("-rulesgo-load-root", go.stdlib.root_file.path)
                 tool_args.add("-rulesgo-load-index", load_index)
-        if relocs:
+        if external_plan:
             extra_inputs.append(graph_linker)
             builder_args.add("-graph_linker", graph_linker)
             builder_args.add("-prelink", prelink.path)
+        if relocs:
             if slots:
                 tool_args.add("-rulesgo-slots")
             for i in range(12):
@@ -484,15 +494,24 @@ def emit_link(
                 extra_inputs.append(std_graphs)
                 tool_args.add("-rulesgo-stdlib-root", go.stdlib.root_file.path)
                 tool_args.add("-rulesgo-stdlib-graphs", std_graphs.path)
-        if prune:
+        if template:
+            sources[test_archives[0].file] = None
+        if prune or template:
             # Remove the original from the Go archive set only. Native, tool
             # and stamp inputs remain protected even if paths overlap.
             others = depset(
                 direct = [f for f in archive.libs.to_list() if f not in sources and (not compact_main or f != archive.data.file)] + stamp_inputs,
                 transitive = [go.cc_toolchain_files, go.sdk.tools, go.stdlib.libs, archive.cgo_deps, archive.cgo_link_inputs, go.stdlib.cgo_link_inputs],
             )
-            plan, projected, skipped = _prune_text(go, executable, graph_linker, sources, plan, skipped, others, compact_main, builder_args, tool_args, exec_group)
             link_inputs = others
+        if template:
+            plan, shape, layout, fill = _template_text(go, executable, graph_linker, test_archives[0].file, plan, exec_group)
+            extra_inputs = [plan, skipped, graph_linker, shape]
+            outputs.append(layout)
+            builder_args.add("-template_archive", shape)
+            builder_args.add("-template_layout", layout)
+        if prune:
+            plan, projected, skipped = _prune_text(go, executable, graph_linker, sources, plan, skipped, others, compact_main, builder_args, tool_args, exec_group)
             extra_inputs = [plan, skipped] + projected
             if compact_main:
                 extra_inputs.append(archive.data.file)
@@ -539,6 +558,9 @@ def emit_link(
         host_args.add("-prelink", prelink.path)
         host_args.add("-o", executable)
         host_args.add_all(patches, before_each = "-reloc_patch")
+        if fill:
+            host_args.add("-template_patch", fill)
+            patches.append(fill)
         go.actions.run(
             inputs = depset(
                 direct = [prelink] + patches + [
@@ -720,3 +742,33 @@ def _prune_text(go, exe, linker, sources, plan, skipped, others, compact_main, c
         exec_group = exec_group,
     )
     return final_plan, projects, final_skip
+
+def _template_text(go, exe, linker, src, plan, exec_group):
+    """Replace the package under test by a template, then pack its live bytes."""
+
+    def output(suffix):
+        return go.actions.declare_file(exe.basename + suffix, sibling = exe)
+
+    shape = output(".template.a")
+    mapped = output(".template.importcfg")
+    layout = output(".layout.json")
+    fill = output(".instructions")
+    go.actions.run(
+        inputs = [src, plan],
+        outputs = [shape, mapped],
+        mnemonic = "GoLinkTemplate",
+        executable = linker,
+        arguments = ["-rulesgo-make-template", src.path, shape.path, plan.path, mapped.path],
+        toolchain = GO_TOOLCHAIN_LABEL,
+        exec_group = exec_group,
+    )
+    go.actions.run(
+        inputs = [src, layout],
+        outputs = [fill],
+        mnemonic = "GoLinkFill",
+        executable = linker,
+        arguments = ["-rulesgo-fill", src.path, layout.path, fill.path],
+        toolchain = GO_TOOLCHAIN_LABEL,
+        exec_group = exec_group,
+    )
+    return mapped, shape, layout, fill

@@ -52,6 +52,8 @@ func link(args []string) error {
 	dwarfFused := flags.Bool("dwarf_fused", false, "Compress DWARF sections inside GoLink.")
 	flags.Var(&relocFiles, "reloc_plan", "Deferred rel32 plan in shard order.")
 	flags.Var(&dwarfFiles, "dwarf_section", "Uncompressed debug section output, in dwarfNames order.")
+	template := flags.String("template_archive", "", "Archive with deferred instruction bytes.")
+	layout := flags.String("template_layout", "", "Placement map for live instruction bytes.")
 	reachSource := flags.String("reach_source", "", "Write a dead text mask for this shape archive instead of linking.")
 	main := flags.String("main", "", "Path to the main archive.")
 	// The main package path populates runtime/debug.BuildInfo.Path. For example,
@@ -96,9 +98,15 @@ func link(args []string) error {
 	if deferred && (len(relocFiles) != relocShards || *prelink == "" || *planIn == "" || *graphLinker == "" || len(nativeObjects) != 0) {
 		return fmt.Errorf("deferred relocations require a planned external link")
 	}
+	if *template != "" || *layout != "" {
+		if *template == "" || *layout == "" || *graphLinker == "" || *planIn == "" || *prelink == "" || len(nativeObjects) != 0 || deferred {
+			return fmt.Errorf("instruction template requires a planned external link")
+		}
+	}
 	if *graphLinker != "" {
 		for _, arg := range toolArgs {
-			if strings.SplitN(strings.TrimLeft(arg, "-"), "=", 2)[0] == "rulesgo-relocs" {
+			switch strings.SplitN(strings.TrimLeft(arg, "-"), "=", 2)[0] {
+			case "rulesgo-relocs", "rulesgo-template", "rulesgo-layout":
 				return fmt.Errorf("reserved relocation flag %q", arg)
 			}
 		}
@@ -163,7 +171,7 @@ func link(args []string) error {
 	modinfo := ""
 	var usedBuildInfoInputs []string
 	var selectedNativeObjects []string
-	if *prelink != "" && !deferred {
+	if *prelink != "" && !deferred && *template == "" {
 		var usedImports []string
 		selectedNativeObjects, usedImports, err = reachableNativeObjects(*packagePath, *mainImportsPath, importsFiles, nativeObjects)
 		if err != nil {
@@ -240,6 +248,9 @@ func link(args []string) error {
 			return fmt.Errorf("experimental linker requires a link plan")
 		}
 		goargs = []string{abs(*graphLinker)}
+		if *template != "" {
+			goargs = append(goargs, "-rulesgo-template="+*template, "-rulesgo-layout="+*layout)
+		}
 		for _, path := range relocFiles {
 			goargs = append(goargs, "-rulesgo-relocs="+path)
 		}
@@ -342,7 +353,7 @@ func link(args []string) error {
 		defer os.Setenv("GOROOT", oldroot)
 	}
 	if *prelink != "" {
-		if err := runPrelink(goenv, goargs, *prelink, selectedNativeObjects, contentBuildID, deferred); err != nil {
+		if err := runPrelink(goenv, goargs, *prelink, selectedNativeObjects, contentBuildID, deferred, *template != ""); err != nil {
 			return err
 		}
 	} else {

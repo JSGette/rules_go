@@ -337,3 +337,32 @@ func TestDeferredRel32(t *testing.T) {
 		}
 	}
 }
+
+func TestApplyInstructions(t *testing.T) {
+	record := func(offset uint32, data ...byte) []byte {
+		b := binary.LittleEndian.AppendUint32(nil, offset)
+		b = binary.LittleEndian.AppendUint32(b, uint32(len(data)))
+		return append(b, data...)
+	}
+	patch := func(records ...[]byte) []byte {
+		b := []byte("RGT1")
+		for _, r := range records {
+			b = append(b, r...)
+		}
+		return b
+	}
+	text := []byte{0, 0, 42, 0}
+	valid := patch(record(0, 7, 8), record(3, 9))
+	if err := applyInstructions(text, valid); err != nil || !reflect.DeepEqual(text, []byte{7, 8, 42, 9}) {
+		t.Fatalf("text %x: %v", text, err)
+	}
+	for _, bad := range [][]byte{
+		nil, []byte("RGP1"), valid[:7], valid[:len(valid)-1],
+		patch(record(0)), patch(record(2, 7)), patch(record(3, 1, 2)),
+		patch(record(0, 0, 0), record(1, 1)), patch(record(3, 0), record(0, 0)),
+	} {
+		if err := applyInstructions([]byte{0, 0, 42, 0}, bad); err == nil {
+			t.Errorf("accepted %x", bad)
+		}
+	}
+}
