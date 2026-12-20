@@ -334,7 +334,12 @@ def emit_link(
             builder_args.add("-dwarf_fused")
     if not prune:
         builder_args.add("-o", link_output)
-    builder_args.add("-main", getattr(archive.data, "_go_file", archive.data.file) if split_link else archive.data.file)
+
+    # Even a generated test main records the fingerprints of its imports.
+    # Give Reach its own analysis copy while keeping the real main in GoLink.
+    compact_main = getattr(archive.data, "_link_shape", None) if prune and compact else None
+    if not compact_main:
+        builder_args.add("-main", getattr(archive.data, "_go_file", archive.data.file) if split_link else archive.data.file)
     if emit_buildinfo:
         config_args.add("-main_package_path", buildinfo_main_package_path)
         config_args.add("-main_imports", archive.data._imports)
@@ -483,17 +488,21 @@ def emit_link(
             # Remove the original from the Go archive set only. Native, tool
             # and stamp inputs remain protected even if paths overlap.
             others = depset(
-                direct = [f for f in archive.libs.to_list() if f not in sources] + stamp_inputs,
+                direct = [f for f in archive.libs.to_list() if f not in sources and (not compact_main or f != archive.data.file)] + stamp_inputs,
                 transitive = [go.cc_toolchain_files, go.sdk.tools, go.stdlib.libs, archive.cgo_deps, archive.cgo_link_inputs, go.stdlib.cgo_link_inputs],
             )
-            plan, projected, skipped = _prune_text(go, executable, graph_linker, sources, plan, skipped, others, builder_args, tool_args, exec_group)
+            plan, projected, skipped = _prune_text(go, executable, graph_linker, sources, plan, skipped, others, compact_main, builder_args, tool_args, exec_group)
             link_inputs = others
             extra_inputs = [plan, skipped] + projected
+            if compact_main:
+                extra_inputs.append(archive.data.file)
         inputs = depset(extra_inputs, transitive = [link_inputs])
         unused_inputs_list = go.actions.declare_file(executable.basename + ".unused_archives", sibling = executable)
         outputs.append(unused_inputs_list)
         final_args = go.actions.args() if prune else builder_args
         if prune:
+            if compact_main:
+                final_args.add("-main", archive.data.file)
             final_args.add("-o", link_output)
             link_args.append(final_args)
         final_args.add("-plan_in", plan)
@@ -620,7 +629,7 @@ def _cache_dwarf(go, executable, compact, sections, exec_group):
         exec_group = exec_group,
     )
 
-def _prune_text(go, exe, linker, sources, plan, skipped, others, common, tool_args, exec_group):
+def _prune_text(go, exe, linker, sources, plan, skipped, others, compact_main, common, tool_args, exec_group):
     """Run one reachability pass, then project each archive independently."""
 
     def output(suffix):
@@ -690,6 +699,9 @@ def _prune_text(go, exe, linker, sources, plan, skipped, others, common, tool_ar
         final_skip = skipped
 
     reach = go.actions.args()
+    if compact_main:
+        shapes.append(compact_main)
+        reach.add("-main", compact_main)
     reach.add("-o", summary)
     reach.add("-graph_linker", linker)
     reach.add("-reach_source", source)
