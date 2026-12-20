@@ -30,11 +30,19 @@ type textMask struct {
 	Shape      string
 	Candidates int
 	Dead       []textRange
+	Compact    bool  `json:",omitempty"`
+	DeadIDs    []int `json:",omitempty"`
 }
 
 func init() {
 	var err error
 	switch {
+	case len(os.Args) == 4 && os.Args[1] == "-rulesgo-compact":
+		var data []byte
+		data, err = compactShape(os.Args[2])
+		if err == nil {
+			err = os.WriteFile(os.Args[3], data, 0666)
+		}
 	case len(os.Args) == 4 && os.Args[1] == "-rulesgo-shape":
 		var data []byte
 		data, _, err = readShape(os.Args[2])
@@ -54,6 +62,10 @@ func init() {
 		log.Fatal(err)
 	}
 	os.Exit(0)
+}
+
+func eligibleText(s *goobj.Sym, n int) bool {
+	return n > 0 && uint32(n) == s.Siz() && objabi.SymKind(s.Type()) == objabi.STEXT && !s.Dupok() && !s.IsLinkname() && !s.ABIWrapper() && !s.WasmExport() && !s.IsPkgInit() && !s.IsGoType() && !s.IsItab() && !s.IsDict()
 }
 
 // Only ordinary Go package text is eligible. Keep the rest of the archive
@@ -85,14 +97,8 @@ func readShape(path string) ([]byte, []textRange, error) {
 		}
 		for i := uint32(0); i < uint32(r.NSym()); i++ {
 			s := r.Sym(i)
-			if objabi.SymKind(s.Type()) != objabi.STEXT || s.Dupok() || s.IsLinkname() || s.ABIWrapper() || s.WasmExport() || s.IsPkgInit() || s.IsGoType() || s.IsItab() || s.IsDict() {
-				continue
-			}
 			off, n := int(r.DataOff(i)), r.DataSize(i)
-			if n == 0 {
-				continue
-			}
-			if off > len(obj)-n || uint32(n) != s.Siz() {
+			if !eligibleText(s, n) || off > len(obj)-n {
 				continue
 			}
 			span := textRange{e.Obj.Offset, i, int(e.Obj.Offset) + off, n}
@@ -209,10 +215,10 @@ func (l *Loader) WriteTextMask() bool {
 		return false
 	}
 	files := []archiveMapping{{Shape: *reachSource, Mask: *reachOutput, Active: true}}
-	multi := strings.HasPrefix(*reachSource, "manifest:")
+	multi := strings.HasPrefix(*reachSource, "manifest:") || CompactReach()
 	if multi {
 		var err error
-		files, err = readMappings(strings.TrimPrefix(*reachSource, "manifest:"))
+		files, err = readMappings(strings.SplitN(*reachSource, ":", 2)[1])
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -257,7 +263,8 @@ func (l *Loader) writeArchiveMask(f archiveMapping, members map[int64][]*oReader
 		return err
 	}
 	mask := textMask{Shape: fmt.Sprintf("%x", sha256.Sum256(data)), Candidates: len(spans)}
-	for _, span := range spans {
+	mask.Compact = strings.HasSuffix(f.Shape, ".compact.a") && CompactReach()
+	for id, span := range spans {
 		matches := members[span.Member]
 		if len(matches) != 1 {
 			continue
@@ -265,7 +272,11 @@ func (l *Loader) writeArchiveMask(f archiveMapping, members map[int64][]*oReader
 		r := matches[0]
 		gi := r.syms[span.Local]
 		if gi != 0 && !l.AttrReachable(gi) && l.objSyms[gi] == (objSym{r.objidx, span.Local}) {
-			mask.Dead = append(mask.Dead, span)
+			if mask.Compact {
+				mask.DeadIDs = append(mask.DeadIDs, id)
+			} else {
+				mask.Dead = append(mask.Dead, span)
+			}
 		}
 	}
 	b, err := json.Marshal(mask)
@@ -293,7 +304,29 @@ func projectArchive(src, manifest, out string) error {
 	if err != nil {
 		return err
 	}
-	if mask.Shape != fmt.Sprintf("%x", sha256.Sum256(shape)) || mask.Candidates != len(spans) {
+	key := shape
+	if mask.Compact {
+		// Resolve ordinal IDs against today's offsets, never against offsets
+		// from the build that generated the cached mask.
+		if len(mask.Dead) != 0 {
+			return fmt.Errorf("unexpected absolute ranges for %s", src)
+		}
+		key, err = compactShape(src)
+		if err != nil {
+			return err
+		}
+		last := -1
+		for _, id := range mask.DeadIDs {
+			if id <= last || id >= len(spans) {
+				return fmt.Errorf("invalid dead function ID in %s", manifest)
+			}
+			mask.Dead = append(mask.Dead, spans[id])
+			last = id
+		}
+	} else if len(mask.DeadIDs) != 0 {
+		return fmt.Errorf("unexpected ordinal mask for %s", src)
+	}
+	if mask.Shape != fmt.Sprintf("%x", sha256.Sum256(key)) || mask.Candidates != len(spans) {
 		return fmt.Errorf("stale reachability mask for %s", src)
 	}
 	original, err := os.ReadFile(src)

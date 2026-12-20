@@ -121,3 +121,75 @@ echo lib.a > bad.skip
 if ./graphlink -rulesgo-map files.json sample.cfg bad.skip s p a b m 2>error; then exit 1;fi
 grep -q 'active archive marked unused' error
 echo 'multi prune PASS'
+
+# A cached decision must be resolved at today's byte offsets. Increase
+# the first function's machine size while the later function stays dead.
+cat >lib.go <<'GO'
+package sample
+//go:noinline
+func First() int {return 101}
+//go:noinline
+func Spare() int {return 201}
+GO
+cat >driver.go <<'GO'
+package main
+import "sample"
+func main(){println(sample.First())}
+GO
+cat >compact.json <<'JSON'
+[{"Source":"lib.a","Shape":"sample.compact.a","Mask":"ordinal.json","Projected":"sample.project.a"}]
+JSON
+: > empty.skip
+cp cfg sample.cfg
+echo 'packagefile sample=lib.a' >>sample.cfg
+./graphlink -rulesgo-map compact.json sample.cfg empty.skip shape.cfg final.cfg s.skip p.skip reach.json
+compact_build(){
+ "$go" tool compile -p sample -pack -o lib.a lib.go
+ "$go" tool compile -p main -importcfg sample.cfg -pack -o driver.a driver.go
+ ./graphlink -rulesgo-compact lib.a sample.compact.a
+}
+compact_reach(){
+ ./graphlink -o scratch -importcfg shape.cfg -rulesgo-reach-source compact:reach.json -rulesgo-reach-out count driver.a
+}
+compact_check(){
+ ./graphlink -rulesgo-project lib.a ordinal.json sample.project.a
+ "$go" tool link -o reference -importcfg sample.cfg driver.a
+ "$go" tool link -o actual -importcfg final.cfg driver.a
+ cmp reference actual
+ test "$(./actual 2>&1)" = "$1"
+}
+compact_build
+compact_reach
+compact_check 101
+grep -Fq '"DeadIDs":[1]' ordinal.json
+cp ordinal.json cached
+cp lib.a initial.a
+cp sample.compact.a before
+sed -i 's/101/4294967297/' lib.go
+compact_build
+test "$(wc -c <lib.a)" != "$(wc -c <initial.a)"
+cmp before sample.compact.a
+compact_check 4294967297
+compact_reach
+cmp cached ordinal.json
+sed 's/"DeadIDs":\[1\]/"DeadIDs":[1,1]/' ordinal.json >dup.json
+if ./graphlink -rulesgo-project lib.a dup.json wrong 2>error; then exit 1;fi
+grep -q 'invalid dead function ID' error
+sed -i 's/return 4294967297/return Spare()+1/' lib.go
+compact_build
+if ./graphlink -rulesgo-project lib.a cached wrong 2>error; then exit 1;fi
+grep -q 'stale reachability mask' error
+compact_reach
+compact_check 202
+echo 'compact prune PASS'
+
+# A stale importer is tolerable only for looking up reachability. Leave
+# driver.a untouched and change the export data of its dependency.
+echo 'func Added() int {return 1}' >>lib.go
+"$go" tool compile -p sample -pack -o lib.a lib.go
+./graphlink -rulesgo-compact lib.a sample.compact.a
+compact_reach
+./graphlink -rulesgo-project lib.a ordinal.json sample.project.a
+if "$go" tool link -o invalid -importcfg final.cfg driver.a >error 2>&1; then exit 1;fi
+grep -q 'fingerprint mismatch' error
+echo 'final fingerprint validation PASS'

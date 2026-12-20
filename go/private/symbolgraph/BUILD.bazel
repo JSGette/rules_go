@@ -4,5 +4,6 @@ exports_files([
     "slots.go.in",
     "load.go.in",
     "prune.go.in",
+    "compact.go.in",
     "cpu_linux.go.in",
 ])

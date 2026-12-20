@@ -30,7 +30,7 @@ def _symbol_linker_impl(ctx):
     ctx.actions.run_shell(
         outputs = [out],
         inputs = depset(
-            [ctx.file._graph_overlay, ctx.file._graph_source, ctx.file._slot_source, ctx.file._load_source, ctx.file._load_cpu_source, ctx.file._prune_source, sdk.go],
+            [ctx.file._graph_overlay, ctx.file._graph_source, ctx.file._slot_source, ctx.file._load_source, ctx.file._load_cpu_source, ctx.file._prune_source, ctx.file._compact_source, sdk.go],
             transitive = [sdk.headers, sdk.srcs, sdk.libs, sdk.tools],
         ),
         arguments = [sdk.go.path, ctx.file._graph_overlay.path, ctx.file._graph_source.path, out.path],
@@ -65,6 +65,7 @@ go_symbol_linker = rule(
         "sdk": attr.label(mandatory = True, providers = [GoSDK]),
         "_graph_overlay": attr.label(default = Label("//go/private/symbolgraph:overlay.go"), allow_single_file = True),
         "_load_cpu_source": attr.label(default = Label("//go/private/symbolgraph:cpu_linux.go.in"), allow_single_file = True),
+        "_compact_source": attr.label(default = Label("//go/private/symbolgraph:compact.go.in"), allow_single_file = True),
         "_prune_source": attr.label(default = Label("//go/private/symbolgraph:prune.go.in"), allow_single_file = True),
         "_load_source": attr.label(default = Label("//go/private/symbolgraph:load.go.in"), allow_single_file = True),
         "_slot_source": attr.label(default = Label("//go/private/symbolgraph:slots.go.in"), allow_single_file = True),

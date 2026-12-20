@@ -198,15 +198,15 @@ def emit_archive(go, source = None, _recompile_suffix = "", recompile_internal_d
     # Shared across all links consuming this configured archive. No link
     # options or target-specific reachability enter the shape action.
     shape = None
-    if ("go_link_prune_local" in go._ctx.features and
-        "go_link_prune_local" not in go._ctx.disabled_features and
+    compact = "go_link_prune_compact" in go._ctx.features and "go_link_prune_compact" not in go._ctx.disabled_features
+    if ((compact or ("go_link_prune_local" in go._ctx.features and "go_link_prune_local" not in go._ctx.disabled_features)) and
         getattr(go.toolchain, "_symbol_linker", None)):
-        shape = go.actions.declare_file(out_lib.basename + ".shape.a", sibling = out_lib)
+        shape = go.actions.declare_file(out_lib.basename + (".compact.a" if compact else ".shape.a"), sibling = out_lib)
         go.actions.run(
             inputs = [out_lib],
             outputs = [shape],
             executable = go.toolchain._symbol_linker,
-            arguments = ["-rulesgo-shape", out_lib.path, shape.path],
+            arguments = ["-rulesgo-compact" if compact else "-rulesgo-shape", out_lib.path, shape.path],
             mnemonic = "GoLinkShape",
             toolchain = GO_TOOLCHAIN_LABEL,
         )

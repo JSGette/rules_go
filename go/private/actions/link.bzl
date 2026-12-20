@@ -159,7 +159,8 @@ def emit_link(
     load_enabled = "go_link_load" in go._ctx.features and "go_link_load" not in go._ctx.disabled_features
     load_control = "go_link_load_control" in go._ctx.features and "go_link_load_control" not in go._ctx.disabled_features
     measure_load = (replay or load_enabled or load_control) and load_index != None and graph_linker != None and go.sdk.version == "1.26.10" and go.mode.goarch == "amd64"
-    local_prune = "go_link_prune_local" in go._ctx.features and "go_link_prune_local" not in go._ctx.disabled_features
+    compact = "go_link_prune_compact" in go._ctx.features and "go_link_prune_compact" not in go._ctx.disabled_features
+    local_prune = compact or ("go_link_prune_local" in go._ctx.features and "go_link_prune_local" not in go._ctx.disabled_features)
     prune = (
         (local_prune or ("go_link_prune" in go._ctx.features and "go_link_prune" not in go._ctx.disabled_features)) and
         graph_linker != None and go.sdk.version == "1.26.10" and
@@ -678,7 +679,7 @@ def _prune_text(go, exe, linker, sources, plan, skipped, others, common, tool_ar
             toolchain = GO_TOOLCHAIN_LABEL,
             exec_group = exec_group,
         )
-        source = "manifest:" + manifest.path
+        source = ("compact:" if any([s.path.endswith(".compact.a") for s in shapes]) else "manifest:") + manifest.path
         shapes.append(manifest)
         summary = output(".reach.count")
         masks.append(summary)

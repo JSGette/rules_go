@@ -22,6 +22,7 @@ func main() {
 	internal := filepath.Join(root, "src/cmd/link/internal")
 	paths := map[string]string{filepath.Join(internal, "loader/rulesgo_graph.go"): graph}
 	paths[filepath.Join(internal, "loader/rulesgo_cpu_linux.go")] = filepath.Join(filepath.Dir(graph), "cpu_linux.go.in")
+	paths[filepath.Join(internal, "loader/rulesgo_compact.go")] = filepath.Join(filepath.Dir(graph), "compact.go.in")
 	paths[filepath.Join(internal, "loader/rulesgo_prune.go")] = filepath.Join(filepath.Dir(graph), "prune.go.in")
 	paths[filepath.Join(internal, "loader/rulesgo_load.go")] = filepath.Join(filepath.Dir(graph), "load.go.in")
 	paths[filepath.Join(internal, "ld/rulesgo_slots.go")] = filepath.Join(filepath.Dir(graph), "slots.go.in")
@@ -72,6 +73,10 @@ func main() {
    for _, ref := range r.graph.iface { l.SetAttrUsedInIface(l.resolve(r,ref),true) }
    return
   }`)
+	// Only compact analysis objects omit import fingerprints. The
+	// normal executable link uses unmodified SDK validation.
+	patch("ld/lib.go",
+		"if libfp != srcfp {", "if loader.CompactReach() && srcfp.IsZero() { return }\n if libfp != srcfp {")
 	patch("ld/deadcode.go",
 		"d.wq.push(symIdx)", `if !buildcfg.Experiment.FieldTrack && !*flagDumpDep && d.ldr.MarkClosed(symIdx) { return }
         d.wq.push(symIdx)`,

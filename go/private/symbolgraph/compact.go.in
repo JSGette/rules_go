@@ -1,0 +1,177 @@
+// Compiled into cmd/link/internal/loader by the Go 1.26.10 overlay.
+package loader
+
+import (
+	"bytes"
+	"cmd/internal/archive"
+	"cmd/internal/goobj"
+	"cmd/internal/objabi"
+	"crypto/sha256"
+	"encoding/binary"
+	"fmt"
+	"os"
+	"strings"
+)
+
+// CompactReach is true only in the analysis subprocess. The ordinary SDK
+// linker sees the real sizes, offsets, hashes and package fingerprints.
+func CompactReach() bool { return strings.HasPrefix(*reachSource, "compact:") }
+
+// compactShape writes a Go archive for the pinned SDK up to deadcode.
+// Only this analysis copy can carry dummy text and omit export data.
+func compactShape(src string) ([]byte, error) {
+	f, err := os.Open(src)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	ar, err := archive.Parse(f, false)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(src)
+	if err != nil {
+		return nil, err
+	}
+	const magic = "!<arch>\n"
+	if !bytes.HasPrefix(raw, []byte(magic)) {
+		return nil, fmt.Errorf("expected archive: %s", src)
+	}
+	out := make([]byte, 0, len(raw))
+	out = append(out, magic...)
+	for _, e := range ar.Entries {
+		if e.Type == archive.EntryPkgDef {
+			continue
+		}
+		data := raw[e.Offset : e.Offset+e.Size]
+		pos := len(out)
+		out = append(out, raw[e.Offset-60:e.Offset]...)
+		if e.Type == archive.EntryGoObj {
+			off := e.Obj.Offset - e.Offset
+			obj, err := compactObject(data[off:])
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, data[:off]...)
+			out = append(out, obj...)
+			copy(out[pos+48:pos+58], fmt.Sprintf("%-10d", len(out)-pos-60))
+		} else {
+			out = append(out, data...)
+		}
+		if len(out)%2 != 0 {
+			out = append(out, 0)
+		}
+	}
+	return out, nil
+}
+
+// Classify only private, edge-free auxiliary records. An ordinary
+// relocation or another use of the same symbol vetoes compaction.
+func auxiliaryLeaves(r *goobj.Reader, n uint32) map[goobj.SymRef]bool {
+	leaves := make(map[goobj.SymRef]bool)
+	for i := uint32(0); i < n; i++ {
+		for _, a := range r.Auxs(i) {
+			ref := a.Sym()
+			switch a.Type() {
+			case goobj.AuxFuncInfo, goobj.AuxPcsp, goobj.AuxPcfile, goobj.AuxPcline, goobj.AuxPcinline, goobj.AuxPcdata:
+				if _, seen := leaves[ref]; !seen {
+					leaves[ref] = true
+				}
+			default:
+				leaves[ref] = false
+			}
+		}
+		for _, rel := range r.Relocs(i) {
+			leaves[rel.Sym()] = false
+		}
+	}
+	return leaves
+}
+
+func debugOnly(s *goobj.Sym, r *goobj.Reader) bool {
+	k := objabi.SymKind(s.Type())
+	return k >= objabi.SDWARFCUINFO && k <= objabi.SDWARFADDR && s.NameLen(r) == 0
+}
+
+func compactObject(obj []byte) ([]byte, error) {
+	r := goobj.NewReaderFromBytes(obj, false)
+	if r == nil {
+		return nil, fmt.Errorf("invalid Go object")
+	}
+	var h goobj.Header
+	if err := h.Read(r); err != nil {
+		return nil, err
+	}
+	offsets := h.Offsets
+	// The target archive and its imports can change export fingerprints
+	// without affecting reachability. Retain the package names and indices.
+	clear(obj[len(goobj.Magic) : len(goobj.Magic)+len(h.Fingerprint)])
+	for p := offsets[goobj.BlkAutolib]; p < offsets[goobj.BlkPkgIdx]; p += 16 {
+		clear(obj[p+8 : p+16])
+	}
+
+	firstHash := uint32(r.NSym() + r.NHashed64def())
+	endHash := firstHash + uint32(r.NHasheddef())
+	n := endHash + uint32(r.NNonpkgdef())
+	leaves := auxiliaryLeaves(r, n)
+	leafID := sha256.Sum256([]byte("rules_go:reach:empty-pc-leaf:v1"))
+	data := make([]byte, 0, offsets[goobj.BlkRefName]-offsets[goobj.BlkData])
+	le := binary.LittleEndian
+	index := offsets[goobj.BlkDataIdx]
+	for i := uint32(0); i < n; i++ {
+		s := r.Sym(i)
+		b := r.Data(i)
+		// Rebuild offsets in order, after reading both bounds of the old slice.
+		le.PutUint32(obj[index+4*i:], uint32(len(data)))
+		k := objabi.SymKind(s.Type())
+		switch {
+		case i < uint32(r.NSym()) && eligibleText(s, len(b)):
+			// Preserve candidate order and nonzero sizes. The SDK looks at
+			// targets, types and addends here, not instruction locations.
+			s.SetSiz(1)
+			b = []byte{0}
+			for j := 0; j < r.NReloc(i); j++ {
+				r.Reloc(i, j).SetOff(0)
+			}
+		case i < uint32(r.NSym()) && debugOnly(s, r):
+			b = nil
+			s.SetSiz(0)
+			for j := 0; j < r.NReloc(i); j++ {
+				rel := r.Reloc(i, j)
+				rel.SetOff(0)
+				if objabi.RelocType(rel.Type()) == objabi.R_DWARFSECREF {
+					rel.SetAdd(0)
+				}
+			}
+		case s.NameLen(r) == 0 && r.NReloc(i) == 0 && r.NAux(i) == 0:
+			switch {
+			case k == objabi.SDATA && i < uint32(r.NSym()) && leaves[goobj.SymRef{PkgIdx: goobj.PkgIdxSelf, SymIdx: i}]:
+				b = nil
+				s.SetSiz(0)
+			case k == objabi.SRODATA && i >= firstHash && i < endHash && leaves[goobj.SymRef{PkgIdx: goobj.PkgIdxHashed, SymIdx: i - firstHash}] && s.Flag() == 0 && s.Flag2() == 0:
+				// These records are reached only through PC metadata. They have
+				// no outgoing edges, so they can coalesce into one anonymous leaf.
+				b = nil
+				s.SetSiz(0)
+				copy(r.Hash(i - firstHash)[:], leafID[:])
+			}
+		}
+		data = append(data, b...)
+	}
+	for i := n; i < n+uint32(r.NNonpkgref()); i++ {
+		if s := r.Sym(i); debugOnly(s, r) {
+			s.SetSiz(0)
+		}
+	}
+	le.PutUint32(obj[index+4*n:], uint32(len(data)))
+	out := append(obj[:offsets[goobj.BlkData]], data...)
+	tail := obj[offsets[goobj.BlkRefName]:]
+	setBlock := func(blk int) {
+		off := h.Size() - 4*(goobj.NBlk-blk)
+		le.PutUint32(out[off:], uint32(len(out)))
+	}
+	setBlock(goobj.BlkRefName)
+	out = append(out, tail...)
+	setBlock(goobj.BlkEnd)
+	return out, nil
+}
