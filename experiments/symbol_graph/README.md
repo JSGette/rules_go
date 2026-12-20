@@ -3,6 +3,7 @@
 See the [Datadog Agent measurements](RESULTS.md).
 See [local reachability and standard library indexing](REACHABILITY.md) for the next experiment.
 See [replaying relocated text](SLOTS.md) for the layout and seed experiment.
+See [DWARF section actions](DWARF.md) for a seed-free experiment with the Bazel action cache.
 
 Experimental flag `--features=go_symbol_graph`. This includes the
 [package plan](../link_plan/README.md) unless that feature is disabled.
