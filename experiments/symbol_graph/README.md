@@ -17,6 +17,7 @@ See [ELF templates](TEMPLATE_ELF.md) for reusing the external linker output acro
 See [local text slots](ELF_SLOTS.md) for caching relative branches when functions grow.
 See [DWARF references and PC tables](ELF_SECTIONS.md) for section-level action reuse with text slots.
 See [DWARF destinations](ELF_SHARDS.md) for caching references to six debug sections independently.
+See [projected DWARF plans and GCC checks](ELF_FAST.md) for the twenty-policy comparison.
 
 Experimental flag `--features=go_symbol_graph`. This includes the
 [package plan](../link_plan/README.md) unless that feature is disabled.

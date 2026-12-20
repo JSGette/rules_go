@@ -92,7 +92,7 @@ def info(exe, mode):
     return row
 
 
-def run(mode, step, inspect=info, samples=SAMPLES):
+def run(mode, step, inspect=info, samples=SAMPLES, actions=TRACK):
     dest = ROOT / mode
     dest.mkdir(exist_ok=True)
     bep = dest / (step + ".bep")
@@ -110,7 +110,7 @@ def run(mode, step, inspect=info, samples=SAMPLES):
             check=True,
         )
         elapsed = round(time.monotonic() - begin, 4)
-    row = prune.collect(mode, step, elapsed, bep, DD, inspect, TRACK)
+    row = prune.collect(mode, step, elapsed, bep, DD, inspect, actions)
     ran = {k: [] for k in NEW}
     for line in bep.read_text().splitlines():
         e = json.loads(line)
@@ -126,7 +126,7 @@ def run(mode, step, inspect=info, samples=SAMPLES):
     return row
 
 
-def cold(mode="sections", inspect=info, output="cold.json"):
+def cold(mode="sections", inspect=info, output="cold.json", actions=TRACK):
     d = ROOT / mode
     row = prune.collect(
         mode,
@@ -135,7 +135,7 @@ def cold(mode="sections", inspect=info, output="cold.json"):
         d / "cold.bep",
         DD,
         inspect,
-        TRACK,
+        actions,
     )
     (ROOT / output).write_text(json.dumps(row, sort_keys=True))
 
