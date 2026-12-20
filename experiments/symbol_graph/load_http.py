@@ -39,7 +39,11 @@ class Handler(BaseHTTPRequestHandler):
         size = int(self.headers["Content-Length"])
         wanted = self.server.wanted
         # Drain other uploads without retaining archives, logs or binaries.
-        if (kind == "cas" and key != wanted) or size > 16 * 1024 * 1024:
+        if (
+            kind == "cas"
+            and key != wanted
+            and key not in getattr(self.server, "additional", ())
+        ) or size > 16 * 1024 * 1024:
             while size:
                 chunk = self.rfile.read(min(size, 128 * 1024))
                 if not chunk:
@@ -48,7 +52,7 @@ class Handler(BaseHTTPRequestHandler):
                 size -= len(chunk)
         else:
             body = self.rfile.read(size)
-            if kind == "cas" and digest(body) != wanted:
+            if kind == "cas" and digest(body) != key:
                 self.reply(400)
                 return
             if kind == "cas" or wanted.encode() in body:

@@ -2,6 +2,7 @@
 
 import json
 import os
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -25,6 +26,47 @@ from prune import (
 MODES = ("stock", "multi")
 CASES = ("hot", "unused", "version", "parse", "time", "grow", "dead", "joint", "live")
 DETAILS = ROOT / "archives.jsonl"
+
+
+def resolve_ordinals(raw, doc):
+    """Independently recover original STEXT ranges from Go 1.26.10 objects."""
+    if raw[:8] != b"!<arch>\n":
+        raise ValueError("not a Go archive")
+    spans = []
+    pos = 8
+    while pos < len(raw):
+        size = int(raw[pos + 48 : pos + 58])
+        data = pos + 60
+        end = data + size
+        pos = end + (size & 1)
+        if not raw.startswith(b"go object ", data):
+            continue
+        base = raw.find(b"\n!\n\0go120ld", data, end)
+        if base < 0:
+            continue
+        base += 3
+        offsets = struct.unpack_from("<19I", raw, base + 20)
+        symbols = base + offsets[3]
+        for i in range((offsets[4] - offsets[3]) // 21):
+            kind, flags, flags2, n = struct.unpack_from(
+                "<BBBI", raw, symbols + 21 * i + 10
+            )
+            # Ignore duplicate-eligible symbols, types, itabs, dictionaries,
+            # init functions, linkname, ABI wrappers and Wasm exports.
+            if kind != 1 or flags & 0x41 or flags2 & 0x7E or not n:
+                continue
+            start, stop = struct.unpack_from("<II", raw, base + offsets[13] + 4 * i)
+            if stop - start == n:
+                spans.append({"Start": base + offsets[16] + start, "Size": n})
+    ids = doc.get("DeadIDs", [])
+    if (
+        doc["Candidates"] != len(spans)
+        or doc["Dead"]
+        or ids != sorted(set(ids))
+        or any(i < 0 or i >= len(spans) for i in ids)
+    ):
+        raise ValueError("invalid compact mask")
+    return [spans[i] for i in ids]
 
 
 def inspect(base):
@@ -72,7 +114,9 @@ def inspect(base):
             if digest(shape) != doc["Shape"]:
                 raise ValueError(f"wrong shape for {src}")
             expected = bytearray(raw)
-            dead = doc["Dead"] or []
+            dead = (
+                resolve_ordinals(raw, doc) if doc.get("Compact") else doc["Dead"] or []
+            )
             for entry in dead:
                 start, n = entry["Start"], entry["Size"]
                 expected[start : start + n] = bytes(n)
@@ -88,6 +132,9 @@ def inspect(base):
                 "dead": len(dead),
                 "dead_bytes": sum(e["Size"] for e in dead),
             }
+            if doc.get("Compact"):
+                target[src]["shape_bytes"] = len(shape)
+            target[src]["mask_bytes"] = len(mask)
         count = int(cfg.with_name(name + ".reach.count").read_text())
         if count != sum(not x.get("skipped") for x in target.values()):
             raise ValueError(name)

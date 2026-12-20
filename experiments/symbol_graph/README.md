@@ -10,6 +10,7 @@ See [shared standard library symbol classes](LOAD.md) for caching part of LoadSy
 See [replaying hashed definition effects](REPLAY.md) for reuse during symbol loading.
 See [discarding dead text before GoLink](PRUNE.md) for executable-specific input pruning.
 See [automatic local archive selection](LOCAL.md) for pruning shared dependencies across consumers.
+See [compact reachability inputs](COMPACT.md) for reusing masks after function sizes change.
 
 Experimental flag `--features=go_symbol_graph`. This includes the
 [package plan](../link_plan/README.md) unless that feature is disabled.
