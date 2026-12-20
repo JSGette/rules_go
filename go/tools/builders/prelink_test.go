@@ -282,3 +282,58 @@ func TestPrelinkHostResponse(t *testing.T) {
 		t.Fatalf("response was not removed: %v", err)
 	}
 }
+
+func TestDeferredRel32(t *testing.T) {
+	le := binary.LittleEndian
+	plan := func(at, target uint32, add int64) []byte {
+		b := le.AppendUint32([]byte("RGR1"), 3)
+		b = le.AppendUint32(b, at)
+		b = le.AppendUint32(b, target)
+		return le.AppendUint64(b, uint64(add))
+	}
+	for _, tc := range []struct {
+		at, target uint32
+		add        int64
+		want       int32
+	}{
+		{0, 20, 3, 19}, {7, 0, -1, -12}, {0, 1 << 31, 3, 1<<31 - 1}, {1<<31 - 4, 0, 0, -1 << 31},
+	} {
+		got, err := resolveRel32(plan(tc.at, tc.target, tc.add))
+		if err != nil || len(got) != 16 || string(got[:4]) != "RGP1" || le.Uint32(got[4:]) != 3 || le.Uint32(got[8:]) != tc.at || int32(le.Uint32(got[12:])) != tc.want {
+			t.Fatalf("plan %+v: %x %v", tc, got, err)
+		}
+	}
+	empty := plan(0, 0, 0)[:8]
+	if b, err := resolveRel32(empty); err != nil || len(b) != 8 {
+		t.Fatalf("empty plan %x: %v", b, err)
+	}
+	for _, bad := range [][]byte{nil, []byte("RGR0abcd"), le.AppendUint32([]byte("RGR1"), 12), plan(0, 0, 0)[:20], plan(0, 1<<31, 4), plan(1<<31-3, 0, 0), append(plan(3, 4, 0), plan(6, 4, 0)[8:]...)} {
+		if _, err := resolveRel32(bad); err == nil {
+			t.Errorf("accepted invalid plan %x", bad)
+		}
+	}
+	text := make([]byte, 16)
+	touched := make([]byte, 2)
+	patch, err := resolveRel32(plan(7, 0, -1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := applyRel32(text, patch, 3, touched); err != nil || int32(le.Uint32(text[7:])) != -12 {
+		t.Fatalf("patch %x: %v", text, err)
+	}
+	for _, at := range []uint32{4, 7, 10, 13} {
+		b, err := resolveRel32(plan(at, 1, 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		le.PutUint32(b[4:], 4)
+		if err := applyRel32(text, b, 4, append([]byte(nil), touched...)); err == nil {
+			t.Errorf("accepted invalid offset %d", at)
+		}
+	}
+	for _, bad := range [][]byte{nil, patch[:12], empty, le.AppendUint32([]byte("RGP1"), 4)} {
+		if err := applyRel32(text, bad, 3, touched); err == nil {
+			t.Errorf("accepted invalid patch %x", bad)
+		}
+	}
+}

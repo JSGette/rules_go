@@ -45,10 +45,12 @@ func link(args []string) error {
 	linkInputs := multiFlag{}
 	nativeObjects := multiFlag{}
 	dwarfFiles := multiFlag{}
+	relocFiles := multiFlag{}
 	archives := archiveMultiFlag{}
 	flags := flag.NewFlagSet("link", flag.ExitOnError)
 	goenv := envFlags(flags)
 	dwarfFused := flags.Bool("dwarf_fused", false, "Compress DWARF sections inside GoLink.")
+	flags.Var(&relocFiles, "reloc_plan", "Deferred rel32 plan in shard order.")
 	flags.Var(&dwarfFiles, "dwarf_section", "Uncompressed debug section output, in dwarfNames order.")
 	main := flags.String("main", "", "Path to the main archive.")
 	// The main package path populates runtime/debug.BuildInfo.Path. For example,
@@ -88,6 +90,17 @@ func link(args []string) error {
 	}
 	if err := goenv.checkFlagsAndSetGoroot(); err != nil {
 		return err
+	}
+	deferred := len(relocFiles) > 0
+	if deferred && (len(relocFiles) != relocShards || *prelink == "" || *planIn == "" || *graphLinker == "" || len(nativeObjects) != 0) {
+		return fmt.Errorf("deferred relocations require a planned external link")
+	}
+	if *graphLinker != "" {
+		for _, arg := range toolArgs {
+			if strings.SplitN(strings.TrimLeft(arg, "-"), "=", 2)[0] == "rulesgo-relocs" {
+				return fmt.Errorf("reserved relocation flag %q", arg)
+			}
+		}
 	}
 	if *prelink != "" {
 		if err := checkPrelinkSDK(goenv); err != nil {
@@ -149,7 +162,7 @@ func link(args []string) error {
 	modinfo := ""
 	var usedBuildInfoInputs []string
 	var selectedNativeObjects []string
-	if *prelink != "" {
+	if *prelink != "" && !deferred {
 		var usedImports []string
 		selectedNativeObjects, usedImports, err = reachableNativeObjects(*packagePath, *mainImportsPath, importsFiles, nativeObjects)
 		if err != nil {
@@ -226,6 +239,9 @@ func link(args []string) error {
 			return fmt.Errorf("experimental linker requires a link plan")
 		}
 		goargs = []string{abs(*graphLinker)}
+		for _, path := range relocFiles {
+			goargs = append(goargs, "-rulesgo-relocs="+path)
+		}
 		if *graphManifest != "" {
 			goargs = append(goargs, "-rulesgo-graphs", *graphManifest)
 		}
@@ -313,7 +329,7 @@ func link(args []string) error {
 		defer os.Setenv("GOROOT", oldroot)
 	}
 	if *prelink != "" {
-		if err := runPrelink(goenv, goargs, *prelink, selectedNativeObjects, contentBuildID); err != nil {
+		if err := runPrelink(goenv, goargs, *prelink, selectedNativeObjects, contentBuildID, deferred); err != nil {
 			return err
 		}
 	} else {

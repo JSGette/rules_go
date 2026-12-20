@@ -52,6 +52,12 @@ func main() {
 		"func deadcode(ctxt *Link) {", "func deadcode(ctxt *Link) {\n defer loader.WriteGraphStats()",
 		"isgotype := d.ldr.IsGoType(symIdx)", "if d.ldr.MarkGraph(symIdx, d.mark) { continue }\n isgotype := d.ldr.IsGoType(symIdx)")
 	patch("ld/data.go",
+		"o = 0\n\t\t\tif rs != 0 {\n\t\t\t\to = ldr.SymValue(rs)", `if relocPlans != nil && siz == 4 && !weak && (rt == objabi.R_CALL || rt == objabi.R_PCREL) && rst == sym.STEXT && deferRel32(ldr,s,rs,off,r.Add()) {
+             continue
+            }
+            o = 0
+            if rs != 0 {
+                o = ldr.SymValue(rs)`,
 		"big := false\n\tfor _, s := range ctxt.Textp {", `big := false
  var prevText loader.Sym
  for _, s := range ctxt.Textp {
@@ -62,6 +68,6 @@ func main() {
   if ldr.IsGeneratedSym(s)`)
 	patch("ld/main.go",
 
-		"asmb(ctxt)\n\texitIfErrors()", "initTextCache(ctxt)\n asmb(ctxt)\n exitIfErrors()\n finishTextCache(ctxt)")
+		"asmb(ctxt)\n\texitIfErrors()", "initTextCache(ctxt)\n initRel32(ctxt)\n asmb(ctxt)\n exitIfErrors()\n finishRel32(ctxt)\n finishTextCache(ctxt)")
 	check(json.NewEncoder(os.Stdout).Encode(map[string]any{"Replace": paths}))
 }

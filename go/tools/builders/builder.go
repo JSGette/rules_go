@@ -77,6 +77,8 @@ func main() {
 		action = dwarfDeflate
 	case "dwarfpack":
 		action = dwarfPack
+	case "relocate":
+		action = relocateText
 	case "hostlink":
 		action = hostlink
 	case "gennogomain":

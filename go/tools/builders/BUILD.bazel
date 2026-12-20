@@ -210,6 +210,7 @@ filegroup(
         "prelink_fips.go",
         "preprofile.go",
         "read.go",
+        "relocate.go",
         "replicate.go",
         "stdlib.go",
         "stdliblist.go",

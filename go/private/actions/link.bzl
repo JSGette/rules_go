@@ -91,7 +91,6 @@ def emit_link(
         not go.mode.pure and not go.mode.race and not go.mode.msan and
         not go.coverage_enabled and not go.static_link
     )
-    prelink = go.declare_directory(go, path = executable.basename + ".prelink") if split_link else None
 
     # Exclude -lstdc++ from link options. We don't want to link against it
     # unless we actually have some C++ code. _cgo_codegen will include it
@@ -142,8 +141,21 @@ def emit_link(
         not go.mode.pure and not go.mode.strip and not go.static_link and
         not any([opt.startswith("-compressdwarf") or opt.startswith("--compressdwarf") or opt in ["-w", "-s"] for opt in gc_linkopts])
     )
+    relocs = (
+        "go_link_relocs" in go._ctx.features and "go_link_relocs" not in go._ctx.disabled_features and
+        "go_link_plan" not in go._ctx.disabled_features and
+        graph_linker != None and go.sdk.version == "1.26.10" and
+        go.sdk.goos == "linux" and go.sdk.goarch == "amd64" and
+        go.mode.goos == "linux" and go.mode.goarch == "amd64" and
+        go.mode.linkmode == LINKMODE_NORMAL and
+        not go.mode.pure and not go.mode.race and not go.mode.msan and
+        not go.coverage_enabled and not go.static_link and not split_link
+    )
+    if relocs and (dwarf or graph_link or getattr(go._ctx.file, "link_seed", None) or "go_link_save" in go._ctx.features):
+        fail("go_link_relocs requires ordinary archives without graph, DWARF or seed features")
+    prelink = go.declare_directory(go, path = executable.basename + ".prelink") if split_link or relocs else None
     plan_link = (
-        (graph_link or fragments or dwarf or "go_link_plan" in go._ctx.features) and
+        (relocs or graph_link or fragments or dwarf or "go_link_plan" in go._ctx.features) and
         "go_link_plan" not in go._ctx.disabled_features and
         go.sdk.goos == "linux" and go.mode.goos == "linux" and
         go.mode.linkmode == LINKMODE_NORMAL and
@@ -170,7 +182,7 @@ def emit_link(
     else:
         extld = extld_from_cc_toolchain(go)
         tool_args.add_all(extld)
-        if extld and (split_link or
+        if extld and (split_link or relocs or
                       go.static_link or
                       go.mode.race or
                       go.mode.linkmode != LINKMODE_NORMAL or
@@ -331,7 +343,8 @@ def emit_link(
     if emit_buildinfo and buildinfo_module_metadata:
         buildinfo_link_inputs = depset([buildinfo_module_metadata], transitive = [buildinfo_link_inputs])
     inputs = depset(transitive = [link_inputs, buildinfo_link_inputs])
-    outputs = [prelink] if split_link else [link_output] + sections
+    patches = []
+    outputs = [prelink] if prelink else [link_output] + sections
     unused_inputs_list = None
     if plan_link:
         plan = go.actions.declare_file(executable.basename + ".link.importcfg", sibling = executable)
@@ -364,7 +377,28 @@ def emit_link(
             exec_group = exec_group,
         )
         extra_inputs = [plan, skipped]
-        if fragments:
+        if relocs:
+            extra_inputs.append(graph_linker)
+            builder_args.add("-graph_linker", graph_linker)
+            builder_args.add("-prelink", prelink.path)
+            if slots:
+                tool_args.add("-rulesgo-slots")
+            for i in range(12):
+                recipe = go.actions.declare_file(executable.basename + ".reloc" + str(i), sibling = executable)
+                builder_args.add("-reloc_plan", recipe)
+                outputs.append(recipe)
+                patch = go.actions.declare_file(recipe.basename + ".patch", sibling = executable)
+                go.actions.run(
+                    inputs = [recipe],
+                    outputs = [patch],
+                    mnemonic = "GoRelocate",
+                    executable = go.toolchain._builder,
+                    arguments = ["relocate", recipe.path, patch.path],
+                    toolchain = GO_TOOLCHAIN_LABEL,
+                    exec_group = exec_group,
+                )
+                patches.append(patch)
+        elif fragments:
             stats = go.actions.declare_file(executable.basename + ".text-stats.json", sibling = executable)
             outputs.append(stats)
             tool_args.add("-rulesgo-slot-stats", stats)
@@ -424,7 +458,7 @@ def emit_link(
         inputs = inputs,
         outputs = outputs,
         unused_inputs_list = unused_inputs_list,
-        mnemonic = "GoPrelink" if split_link else "GoLink",
+        mnemonic = "GoPrelink" if prelink else "GoLink",
         executable = go.toolchain._builder,
         arguments = [builder_args, "--", tool_args],
         env = go.env,
@@ -432,13 +466,14 @@ def emit_link(
         exec_group = exec_group,
     )
 
-    if split_link:
+    if prelink:
         host_args = go.builder_args(go, "hostlink")
         host_args.add("-prelink", prelink.path)
         host_args.add("-o", executable)
+        host_args.add_all(patches, before_each = "-reloc_patch")
         go.actions.run(
             inputs = depset(
-                direct = [prelink] + [
+                direct = [prelink] + patches + [
                     d._cgo_objects
                     for d in test_archives
                     if getattr(d, "_cgo_objects", None) != None

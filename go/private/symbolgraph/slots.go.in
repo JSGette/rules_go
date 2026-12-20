@@ -242,3 +242,110 @@ func finishTextCache(ctxt *Link) {
 	}
 	textReuse = nil
 }
+
+// A recipe contains only section-relative operands. The host still needs
+// the original ELF relocation tables for all cross-section references.
+var relocFiles []string
+
+func init() {
+	flag.Func("rulesgo-relocs", "deferred rel32 action output", func(path string) error {
+		relocFiles = append(relocFiles, path)
+		return nil
+	})
+}
+
+var relocPlans map[loader.Sym]*[]byte
+
+func initRel32(ctxt *Link) {
+	if len(relocFiles) == 0 {
+		return
+	}
+	if len(relocFiles) != 12 || !ctxt.IsExternal() || !ctxt.IsLinux() || !ctxt.IsAMD64() || !ctxt.IsExe() || ctxt.DynlinkingGo() || textReuse != nil || *flagRandLayout != 0 || *FlagDebugTextSize != 0 || *FlagDebugTramp != 0 {
+		Exitf("rules_go: deferred relocations require a normal external linux/amd64 executable")
+	}
+	// writeBlock owns disjoint symbols. Keep the map read-only after init.
+	l := ctxt.loader
+	relocPlans = make(map[loader.Sym]*[]byte, len(ctxt.Textp))
+	plans := make([][]byte, len(ctxt.Textp))
+	for i, s := range ctxt.Textp {
+		if l.SymType(s) != sym.STEXT || l.IsGeneratedSym(s) || l.OuterSym(s) != 0 || l.SymSect(s) == nil || l.SymSect(s).Name != ".text" {
+			continue
+		}
+		// Do not defer writes that could alias a later relocation.
+		rr := l.Relocs(s)
+		end := int64(0)
+		for j := 0; j < rr.Count(); j++ {
+			r := rr.At(j)
+			if r.Siz() == 0 {
+				continue
+			}
+			if int64(r.Off()) < end {
+				end = -1
+				break
+			}
+			end = int64(r.Off()) + int64(r.Siz())
+		}
+		if end > 0 {
+			relocPlans[s] = &plans[i]
+		}
+	}
+}
+
+// Called after the SDK's checks and its external relocation cases.
+func deferRel32(l *loader.Loader, s, t loader.Sym, off int32, add int64) bool {
+	p := relocPlans[s]
+	if p == nil || l.SymSect(s) != l.SymSect(t) {
+		return false
+	}
+	base := int64(l.SymSect(s).Vaddr)
+	at := l.SymValue(s) - base + int64(off)
+	dest := l.SymValue(t) - base
+	if at < 0 || at > 1<<32-4 || dest < 0 || dest > 1<<32-1 {
+		return false
+	}
+	le := binary.LittleEndian
+	*p = le.AppendUint32(*p, uint32(at))
+	*p = le.AppendUint32(*p, uint32(dest))
+	*p = le.AppendUint64(*p, uint64(add))
+	return true
+}
+
+func finishRel32(ctxt *Link) {
+	if relocPlans == nil {
+		return
+	}
+	const n = 12
+	var parts [n][]byte
+	// Use the higher endpoint so references from early, stable code to
+	// edited functions don't invalidate the earlier shards. Limit churn from
+	// small length changes by rounding the range width up to 16 KiB.
+	var extent uint64
+	for _, s := range ctxt.Textp {
+		if relocPlans[s] != nil {
+			end := ctxt.loader.SymValue(s) + ctxt.loader.SymSize(s) - int64(ctxt.loader.SymSect(s).Vaddr)
+			if end > 0 {
+				extent = max(extent, uint64(end))
+			}
+		}
+	}
+	const align = 16 << 10
+	width := max(uint64(align), ((extent+n-1)/n+align-1)&^(align-1))
+	for _, s := range ctxt.Textp {
+		p := relocPlans[s]
+		if p == nil {
+			continue
+		}
+		for b := *p; len(b) > 0; b = b[16:] {
+			at, dest := binary.LittleEndian.Uint32(b), binary.LittleEndian.Uint32(b[4:])
+			i := min(n-1, uint64(max(at, dest))/width)
+			parts[i] = append(parts[i], b[:16]...)
+		}
+	}
+	for i, b := range parts {
+		header := binary.LittleEndian.AppendUint32([]byte("RGR1"), uint32(i))
+		if err := os.WriteFile(relocFiles[i], append(header, b...), 0666); err != nil {
+			Exitf("write relocation plan: %v", err)
+		}
+	}
+	relocPlans = nil
+}
