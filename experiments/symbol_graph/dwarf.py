@@ -128,9 +128,14 @@ def collect(mode, name, bep, wall):
             }
             if f.get("digest") and f["digest"] != binary["sha"]:
                 raise ValueError(p)
-            if mode == "cache":
+            if mode in ("cache", "blocks"):
                 raw = {}
-                for section in SECTIONS:
+                inputs = SECTIONS
+                suffix = ".zlib"
+                if mode == "blocks":
+                    inputs = [f"{s}.part{i}" for s in SECTIONS for i in range(6)]
+                    suffix = ".deflate"
+                for section in inputs:
                     path = Path(str(exe) + ".debug_" + section)
                     part = path.read_bytes()
                     raw[section] = {
@@ -138,7 +143,7 @@ def collect(mode, name, bep, wall):
                         "size": len(part),
                         "hits4k": block_hits(path.name, part, 4096),
                         "hits64k": block_hits(path.name, part, 65536),
-                        "compressed": Path(str(path) + ".zlib").stat().st_size,
+                        "compressed": Path(str(path) + suffix).stat().st_size,
                     }
                 binary["raw"] = raw
                 binary["compact"] = Path(str(exe) + ".dwarf.elf").stat().st_size

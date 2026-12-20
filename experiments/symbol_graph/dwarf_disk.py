@@ -9,14 +9,14 @@ from datadog import DD, ROOT, RUNNER, edit, restore, tests
 from dwarf import digest, inspect_elf
 
 
-def run(label, cache):
+def run(label, cache, mode="cache"):
     bep = ROOT / (label + ".bep")
     log = ROOT / (label + ".log")
     with log.open("w") as out:
         subprocess.run(
             [
                 str(RUNNER),
-                "cache",
+                mode,
                 "--disk_cache=" + str(cache),
                 "--build_event_publish_all_actions",
                 "--execution_log_json_file=" + str(ROOT / (label + ".exec.json")),
@@ -73,7 +73,7 @@ def main():
         restore()
 
 
-def verify():
+def read_events():
     """Extract evidence without exporting environment variables and arguments."""
     decoder = json.JSONDecoder()
     table = {}
@@ -102,6 +102,11 @@ def verify():
                     for o in r["actualOutputs"]
                 },
             }
+    return table
+
+
+def verify():
+    table = read_events()
     a, b, c = (table[k] for k in "abc")
     if len(a) != 7 or a.keys() != b.keys() or b.keys() != c.keys():
         raise ValueError("unexpected action set")
