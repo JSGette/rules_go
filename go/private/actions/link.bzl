@@ -141,7 +141,8 @@ def emit_link(
         not go.mode.pure and not go.mode.strip and not go.static_link and
         not any([opt.startswith("-compressdwarf") or opt.startswith("--compressdwarf") or opt in ["-w", "-s"] for opt in gc_linkopts])
     )
-    fast = "go_link_elf_fast" in go._ctx.features and "go_link_elf_fast" not in go._ctx.disabled_features
+    phase = "go_link_elf_phase" in go._ctx.features and "go_link_elf_phase" not in go._ctx.disabled_features
+    fast = phase or ("go_link_elf_fast" in go._ctx.features and "go_link_elf_fast" not in go._ctx.disabled_features)
     debug_shards = fast or ("go_link_elf_shards" in go._ctx.features and "go_link_elf_shards" not in go._ctx.disabled_features)
     section_tables = debug_shards or ("go_link_elf_sections" in go._ctx.features and "go_link_elf_sections" not in go._ctx.disabled_features)
     local_relocs = section_tables or ("go_link_elf_slots" in go._ctx.features and "go_link_elf_slots" not in go._ctx.disabled_features)
@@ -401,6 +402,7 @@ def emit_link(
     if emit_buildinfo and buildinfo_module_metadata:
         buildinfo_link_inputs = depset([buildinfo_module_metadata], transitive = [buildinfo_link_inputs])
     inputs = depset(transitive = [link_inputs, buildinfo_link_inputs])
+    prelink_env = go.env
     table_plans = []
     debug_sites = None
     verified = []
@@ -556,6 +558,8 @@ def emit_link(
             outputs.append(layout)
             builder_args.add("-template_archive", shape)
             builder_args.add("-template_layout", layout)
+            if phase and local_relocs:
+                prelink_env = _prelink_load(go, executable, graph_linker, archive, exec_group, outputs, extra_inputs, tool_args)
         if prune:
             plan, projected, skipped = _prune_text(go, executable, graph_linker, sources, plan, skipped, others, compact_main, builder_args, tool_args, exec_group)
             extra_inputs = [plan, skipped] + projected
@@ -594,7 +598,7 @@ def emit_link(
         mnemonic = "GoPrelink" if prelink else "GoLink",
         executable = go.toolchain._builder,
         arguments = link_args + ["--", tool_args],
-        env = go.env,
+        env = prelink_env,
         toolchain = GO_TOOLCHAIN_LABEL,
         exec_group = exec_group,
     )
@@ -922,3 +926,48 @@ def _elf_template(go, exe, instructions, constants, host_args, exec_group, patch
         exec_group = exec_group,
     )
     return host_outputs
+
+def _prelink_load(go, exe, linker, archive, exec_group, outputs, inputs, args):
+    """Factor stable hash-class assignment out of the SDK prelink."""
+    setting = go._ctx.var.get("GO_PRELINK", "deps-classes:4:100")
+    parts = setting.split(":")
+    if len(parts) != 3 or parts[0] not in ["sdk", "std-classes", "std-replay", "deps-classes", "deps-replay"] or parts[1] not in ["1", "4"] or parts[2] not in ["100", "400"]:
+        fail("unsupported GO_PRELINK setting: " + setting)
+    strategy, procs, gc = parts
+    stats = go.actions.declare_file(exe.basename + ".preload.json", sibling = exe)
+    args.add("-rulesgo-load-stats", stats)
+    outputs.append(stats)
+    if strategy.startswith("deps-"):
+        kind = strategy[5:]
+        index = go.actions.declare_file(exe.basename + ".preload." + kind, sibling = exe)
+        listing = go.actions.declare_file(exe.basename + ".preload.inputs", sibling = exe)
+
+        # The go_test rule produces the internal, external and main
+        # archives. Any of them can change after a test package edit.
+        deps = depset(
+            direct = [f for f in archive.libs.to_list() if f.owner != archive.data.file.owner],
+            transitive = [go.stdlib.libs],
+        )
+        manifest = go.actions.args()
+        manifest.add_all(deps)
+        manifest.set_param_file_format("multiline")
+        go.actions.write(listing, manifest)
+        go.actions.run(
+            inputs = depset(direct = [listing], transitive = [deps]),
+            outputs = [index],
+            mnemonic = "GoPrelinkIndex",
+            executable = linker,
+            arguments = ["-rulesgo-index-deps", kind, listing.path, index.path],
+            toolchain = GO_TOOLCHAIN_LABEL,
+            exec_group = exec_group,
+        )
+        args.add("-rulesgo-load-root", ".")
+    elif strategy.startswith("std-"):
+        index = go.stdlib._replay_index if strategy == "std-replay" else go.stdlib._load_index
+        args.add("-rulesgo-load-root", go.stdlib.root_file.path)
+    else:
+        index = None
+    if index:
+        inputs.append(index)
+        args.add("-rulesgo-load-index", index)
+    return dict(go.env, GOMAXPROCS = procs, GOGC = gc)

@@ -198,6 +198,14 @@ func TestPrelinkFlagRestrictions(t *testing.T) {
 	if err := validatePrelinkToolArgs(base); err != nil {
 		t.Fatal(err)
 	}
+	for _, flag := range []string{"-rulesgo-load-stats", "-rulesgo-load-root", "-rulesgo-load-index"} {
+		if err := validatePrelinkToolArgs(append(base, flag, "input")); err != nil {
+			t.Errorf("rejected %s with a path: %v", flag, err)
+		}
+		if err := validatePrelinkToolArgs(append(base, flag)); err == nil {
+			t.Errorf("accepted %s without a path", flag)
+		}
+	}
 	for _, extra := range [][]string{{"-linkmode=internal"}, {"-buildmode", "pie"}, {"-tmpdir=/tmp"}, {"-extld", "/usr/bin/other"}, {"-extld=/usr/bin/other"}, {"-o", "other"}, {"-fipso=other"}, {"-linkshared"}, {"-race"}, {"-H", "windows"}} {
 		if err := validatePrelinkToolArgs(append(append([]string{}, base...), extra...)); err == nil {
 			t.Errorf("unsupported override accepted: %q", extra)

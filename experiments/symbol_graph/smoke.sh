@@ -92,6 +92,17 @@ b = json.load(open("replay.json"))
 assert all(a[k] == b[k] for k in a)
 assert b["events_applied"] + b["events_reused"] == b["direct"]
 PYTHON
+# The manifest can include duplicate paths and non-archive tree members.
+printf '%s\n' main.a cfg main.a > deps.list
+for kind in classes replay; do
+ ./graphlink -rulesgo-index-deps "$kind" deps.list deps.idx
+ textlink -rulesgo-load-root . -rulesgo-load-index deps.idx -rulesgo-load-stats partial.json
+ cmp stock replay
+ cmp "${kind/classes/indexed}.json" partial.json
+done
+echo ./main.a > invalid.list
+if ./graphlink -rulesgo-index-deps classes invalid.list deps.idx 2>err; then exit 1; fi
+grep -q 'invalid dependency archive' err
 # A valid checksum on a snapshot from an incompatible object must not
 # bypass the metadata check, even when the ordinal count is unchanged.
 python3 - <<'PYTHON'

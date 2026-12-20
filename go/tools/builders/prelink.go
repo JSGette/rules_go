@@ -105,6 +105,7 @@ func validatePrelinkToolArgs(args []string) error {
 		"L": true, "R": true, "T": true, "D": true, "E": true, "r": true,
 		"k": true, "libgcc": true, "installsuffix": true, "strictdups": true,
 		"debugtramp": true, "debugtextsize": true, "funcalign": true, "randlayout": true,
+		"rulesgo-load-stats": true, "rulesgo-load-root": true, "rulesgo-load-index": true,
 	}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -423,6 +424,11 @@ func runPrelink(e *env, args []string, tree string, nativeObjects []string, cont
 	}
 	if _, err := os.Stat(filepath.Join(tree, prelinkOutputName)); !os.IsNotExist(err) {
 		return fmt.Errorf("prelink handoff unexpectedly produced a binary")
+	}
+	for _, line := range strings.Split(diagnostics.String(), "\n") {
+		if strings.HasPrefix(line, "rulesgo_phase ") || strings.HasPrefix(line, "rulesgo_load ") || strings.HasPrefix(line, "rulesgo_memory ") {
+			fmt.Fprintln(os.Stderr, line)
+		}
 	}
 	var receipt prelinkReceipt
 	if err := readCgoJSON(filepath.Join(tree, prelinkReceiptName), &receipt); err != nil {

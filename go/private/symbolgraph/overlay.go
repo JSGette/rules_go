@@ -40,6 +40,15 @@ func main() {
 			}
 			src = strings.Replace(src, changes[i], changes[i+1], 1)
 		}
+		if rel == "ld/main.go" {
+			for _, name := range []string{"loadlib", "deadcode", "dwarfGenerateDebugInfo", "pclntab", "dwarfGenerateDebugSyms", "dodata", "Asmb", "Asmb2", "hostlink"} {
+				mark := fmt.Sprintf("bench.Start(%q)", name)
+				if strings.Count(src, mark) != 1 {
+					panic("incompatible SDK phase " + name)
+				}
+				src = strings.Replace(src, mark, mark+"\n ctxt.loader.PrelinkPhase("+fmt.Sprintf("%q", name)+")", 1)
+			}
+		}
 		out := filepath.Join(dir, filepath.Base(path))
 		check(os.WriteFile(out, []byte(src), 0600))
 		paths[path] = out

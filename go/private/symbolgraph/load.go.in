@@ -13,6 +13,8 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
 	"time"
 )
@@ -50,6 +52,21 @@ func (k loadKey) bucket(mask uint32) uint32 {
 }
 
 func init() {
+	if len(os.Args) == 5 && os.Args[1] == "-rulesgo-index-deps" {
+		list, err := os.ReadFile(os.Args[3])
+		if err != nil {
+			log.Fatal(err)
+		}
+		if os.Args[2] != "classes" && os.Args[2] != "replay" {
+			log.Fatal("unknown dependency index type")
+		}
+		files := strings.Split(strings.TrimSuffix(string(list), "\n"), "\n")
+		sort.Strings(files)
+		if err := indexArchives(".", os.Args[4], os.Args[2] == "replay", files); err != nil {
+			log.Fatal(err)
+		}
+		os.Exit(0)
+	}
 	if len(os.Args) == 4 && (os.Args[1] == "-rulesgo-index-load" || os.Args[1] == "-rulesgo-index-replay") {
 		if err := buildLoadIndex(os.Args[2], os.Args[3], os.Args[1] == "-rulesgo-index-replay"); err != nil {
 			log.Fatal(err)
@@ -59,17 +76,29 @@ func init() {
 }
 
 func buildLoadIndex(root, out string, replay bool) error {
+	var files []string
+	if err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && strings.HasSuffix(path, ".a") {
+			files = append(files, path)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	return indexArchives(root, out, replay, files)
+}
+
+// A dependency snapshot covers the declared archive set only. No walk
+// of the execroot, no cached global symbol numbers or order assumptions.
+func indexArchives(root, out string, replay bool, files []string) error {
 	events := map[loadEvent]uint32{}
 	var records []byte
 	ids := map[loadKey]uint32{}
 	var keys, objects []byte
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() || !strings.HasSuffix(path, ".a") {
-			return nil
-		}
+	add := func(path string) error {
 		rel, err := filepath.Rel(root, path)
 		if err != nil {
 			return err
@@ -125,9 +154,17 @@ func buildLoadIndex(root, out string, replay bool) error {
 			}
 		}
 		return nil
-	})
-	if err != nil {
-		return err
+	}
+	for i, path := range files {
+		if !strings.HasSuffix(path, ".a") || (i > 0 && path == files[i-1]) {
+			continue
+		}
+		if root == "." && (!filepath.IsLocal(path) || filepath.Clean(path) != path) {
+			return fmt.Errorf("invalid dependency archive %q", path)
+		}
+		if err := add(path); err != nil {
+			return err
+		}
 	}
 	n := uint32(len(ids))
 	size := uint32(1)
@@ -314,6 +351,11 @@ func startLoad(l *Loader) loadTimer {
 			continue
 		}
 		ids, ok := t.index.objects[loadObject{path, r.loadOffset}]
+		// An explicit dependency manifest omits the changing test archive
+		// and main. Their full keys still consult the same owner table.
+		if !ok && *loadRoot == "." {
+			continue
+		}
 		if ok && t.index.replay != nil {
 			if loadMetadataHash(r.Reader) != [sha256.Size]byte(ids) {
 				log.Fatalf("rules_go: stale load replay for %s", path)
@@ -473,5 +515,28 @@ func (p *loadReplay) apply(d *loadDictionary, l *Loader, r *oReader) {
 	}
 	if before == p.applied {
 		p.reused++
+	}
+}
+
+// Emit timings only to diagnostics. All declared action outputs remain deterministic.
+var phaseClock struct {
+	name  string
+	start time.Time
+	cpu   time.Duration
+}
+
+func (*Loader) PrelinkPhase(name string) {
+	if *loadStatsPath == "" {
+		return
+	}
+	now, cpu := time.Now(), loadCPU()
+	if phaseClock.name != "" {
+		fmt.Fprintf(os.Stderr, "rulesgo_phase %s %s %d %d\n", filepath.Base(*loadStatsPath), phaseClock.name, now.Sub(phaseClock.start).Nanoseconds(), cpu-phaseClock.cpu)
+	}
+	phaseClock.name, phaseClock.start, phaseClock.cpu = name, now, cpu
+	if name == "hostlink" {
+		var mem runtime.MemStats
+		runtime.ReadMemStats(&mem)
+		fmt.Fprintf(os.Stderr, "rulesgo_memory %s %d %d %d\n", filepath.Base(*loadStatsPath), mem.TotalAlloc, mem.HeapSys, mem.NumGC)
 	}
 }
