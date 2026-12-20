@@ -50,15 +50,17 @@ func (k loadKey) bucket(mask uint32) uint32 {
 }
 
 func init() {
-	if len(os.Args) == 4 && os.Args[1] == "-rulesgo-index-load" {
-		if err := buildLoadIndex(os.Args[2], os.Args[3]); err != nil {
+	if len(os.Args) == 4 && (os.Args[1] == "-rulesgo-index-load" || os.Args[1] == "-rulesgo-index-replay") {
+		if err := buildLoadIndex(os.Args[2], os.Args[3], os.Args[1] == "-rulesgo-index-replay"); err != nil {
 			log.Fatal(err)
 		}
 		os.Exit(0)
 	}
 }
 
-func buildLoadIndex(root, out string) error {
+func buildLoadIndex(root, out string, replay bool) error {
+	events := map[loadEvent]uint32{}
+	var records []byte
 	ids := map[loadKey]uint32{}
 	var keys, objects []byte
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
@@ -98,6 +100,10 @@ func buildLoadIndex(root, out string) error {
 			objects = append(objects, rel...)
 			objects = le.AppendUint64(objects, uint64(e.Obj.Offset))
 			objects = le.AppendUint32(objects, count)
+			if replay {
+				sum := loadMetadataHash(r)
+				objects = append(objects, sum[:]...)
+			}
 			for i := uint32(0); i < count; i++ {
 				k := definitionKey(r, uint32(r.NHashed64def()), i)
 				id := ids[k]
@@ -105,6 +111,15 @@ func buildLoadIndex(root, out string) error {
 					id = uint32(len(ids) + 1)
 					ids[k] = id
 					keys = append(keys, k[:]...)
+				}
+				if replay {
+					ev := makeLoadEvent(id, r.Sym(uint32(r.NSym())+i))
+					id = events[ev]
+					if id == 0 {
+						id = uint32(len(events) + 1)
+						events[ev] = id
+						records = ev.appendTo(records)
+					}
 				}
 				objects = le.AppendUint32(objects, id)
 			}
@@ -128,12 +143,20 @@ func buildLoadIndex(root, out string) error {
 		}
 		slots[i] = id
 	}
-	data := le.AppendUint32([]byte(loadMagic), n)
+	magic := loadMagic
+	if replay {
+		magic = replayMagic
+	}
+	data := le.AppendUint32([]byte(magic), n)
 	data = le.AppendUint32(data, size)
 	for _, id := range slots {
 		data = le.AppendUint32(data, id)
 	}
 	data = append(data, keys...)
+	if replay {
+		data = le.AppendUint32(data, uint32(len(events)))
+		data = append(data, records...)
+	}
 	data = append(data, objects...)
 	sum := sha256.Sum256(data)
 	return os.WriteFile(out, append(data, sum[:]...), 0666)
@@ -144,6 +167,7 @@ type loadObject struct {
 	offset int64
 }
 type loadDictionary struct {
+	replay                             *loadReplay
 	table, keys                        []byte
 	mask                               uint32
 	owners                             []symAndSize
@@ -153,7 +177,8 @@ type loadDictionary struct {
 
 func parseLoadIndex(data []byte) (*loadDictionary, error) {
 	bad := fmt.Errorf("invalid rules_go load index")
-	if len(data) < len(loadMagic)+8+sha256.Size || !bytes.HasPrefix(data, []byte(loadMagic)) {
+	replay := bytes.HasPrefix(data, []byte(replayMagic))
+	if len(data) < len(loadMagic)+8+sha256.Size || (!replay && !bytes.HasPrefix(data, []byte(loadMagic))) {
 		return nil, bad
 	}
 	end := len(data) - sha256.Size
@@ -168,6 +193,20 @@ func parseLoadIndex(data []byte) (*loadDictionary, error) {
 	}
 	d := &loadDictionary{mask: uint32(size - 1), table: b[:4*size], keys: b[4*size : 4*size+17*n], owners: make([]symAndSize, n+1), objects: make(map[loadObject][]byte)}
 	b = b[4*size+17*n:]
+	prefix := 0
+	if replay {
+		if len(b) < 4 {
+			return nil, bad
+		}
+		count := int(le.Uint32(b))
+		b = b[4:]
+		if count < n || count > len(b)/eventSize {
+			return nil, bad
+		}
+		d.replay = &loadReplay{events: b[:count*eventSize], ready: make([]Sym, count+1)}
+		b = b[count*eventSize:]
+		prefix = sha256.Size
+	}
 	for len(b) > 0 {
 		if len(b) < 16 {
 			return nil, bad
@@ -179,11 +218,11 @@ func parseLoadIndex(data []byte) (*loadDictionary, error) {
 		key := loadObject{string(b[4 : 4+width]), int64(le.Uint64(b[4+width:]))}
 		count := int(le.Uint32(b[12+width:]))
 		b = b[16+width:]
-		if _, ok := d.objects[key]; ok || count > len(b)/4 {
+		if _, ok := d.objects[key]; ok || len(b) < prefix || count > (len(b)-prefix)/4 {
 			return nil, bad
 		}
-		d.objects[key] = b[:4*count]
-		b = b[4*count:]
+		d.objects[key] = b[:prefix+4*count]
+		b = b[prefix+4*count:]
 	}
 	return d, nil
 }
@@ -236,7 +275,10 @@ func (d *loadDictionary) install(l *Loader, r *oReader, li, size, id uint32, nex
 	return v.sym
 }
 
+var loadCPU = func() time.Duration { return 0 }
+
 type loadTimer struct {
+	cpu, setupCPU                   time.Duration
 	start                           time.Time
 	setup                           time.Duration
 	index                           *loadDictionary
@@ -248,6 +290,7 @@ func startLoad(l *Loader) loadTimer {
 	if *loadStatsPath == "" && *loadIndexPath == "" {
 		return t
 	}
+	t.cpu = loadCPU()
 	t.start = time.Now()
 	if *loadIndexPath != "" {
 		data, err := os.ReadFile(*loadIndexPath)
@@ -271,6 +314,12 @@ func startLoad(l *Loader) loadTimer {
 			continue
 		}
 		ids, ok := t.index.objects[loadObject{path, r.loadOffset}]
+		if ok && t.index.replay != nil {
+			if loadMetadataHash(r.Reader) != [sha256.Size]byte(ids) {
+				log.Fatalf("rules_go: stale load replay for %s", path)
+			}
+			ids = ids[sha256.Size:]
+		}
 		if !ok || len(ids) != 4*(r.nhashed64def+r.nhasheddef) {
 			log.Fatalf("rules_go: missing or stale load index for %s", path)
 		}
@@ -280,6 +329,7 @@ func startLoad(l *Loader) loadTimer {
 	}
 	t.archives = len(seen)
 	t.setup = time.Since(t.start)
+	t.setupCPU = loadCPU() - t.cpu
 	return t
 }
 
@@ -288,6 +338,7 @@ func (t loadTimer) write(l *Loader) {
 		return
 	}
 	elapsed := time.Since(t.start)
+	cpu := loadCPU() - t.cpu
 	for _, r := range l.objs[goObjStart:] {
 		r.loadIDs = nil
 	}
@@ -295,13 +346,18 @@ func (t loadTimer) write(l *Loader) {
 		return
 	}
 	// Keep timestamps out of declared outputs so AC entries are deterministic.
-	fmt.Fprintf(os.Stderr, "rulesgo_load %s %d %d\n", filepath.Base(*loadStatsPath), elapsed.Nanoseconds(), t.setup.Nanoseconds())
+	fmt.Fprintf(os.Stderr, "rulesgo_load %s %d %d %d %d\n", filepath.Base(*loadStatsPath), elapsed.Nanoseconds(), t.setup.Nanoseconds(), cpu.Nanoseconds(), t.setupCPU.Nanoseconds())
 	stats := map[string]int64{"definitions": int64(t.defs), "hashed": int64(t.hashed), "unique_hashed": int64(l.nhashedsyms), "archives": int64(t.archives), "objects": int64(t.objects)}
 	if d := t.index; d != nil {
 		stats["direct"] = int64(d.direct)
 		stats["external_matches"] = int64(d.imported)
 		stats["indexed_unique"] = int64(d.unique)
 		stats["replaced"] = int64(d.replaced)
+		if p := d.replay; p != nil {
+			stats["events_applied"] = int64(p.applied)
+			stats["events_reused"] = int64(d.direct - p.applied)
+			stats["objects_reused"] = int64(p.reused)
+		}
 	}
 	b, err := json.Marshal(stats)
 	if err != nil {
@@ -309,5 +365,113 @@ func (t loadTimer) write(l *Loader) {
 	}
 	if err = os.WriteFile(*loadStatsPath, b, 0666); err != nil {
 		log.Fatal(err)
+	}
+}
+
+// Replay stores the effects of preloadSyms for hashed definitions. Global
+// symbol numbers depend on the executable and never enter the artifact.
+const (
+	replayMagic = "RGRP01\n"
+	eventSize   = 13
+	eventLocal  = 1
+	eventIface  = 2
+	eventExport = 4
+)
+
+type loadEvent struct {
+	class, size, align uint32
+	flags              byte
+}
+
+func makeLoadEvent(class uint32, sym *goobj.Sym) loadEvent {
+	e := loadEvent{class: class, size: sym.Siz(), align: sym.Align()}
+	if sym.Local() {
+		e.flags |= eventLocal
+	}
+	if sym.UsedInIface() {
+		e.flags |= eventIface
+	}
+	if sym.WasmExport() {
+		e.flags |= eventExport
+	}
+	return e
+}
+
+func (e loadEvent) appendTo(b []byte) []byte {
+	b = le.AppendUint32(b, e.class)
+	b = le.AppendUint32(b, e.size)
+	b = le.AppendUint32(b, e.align)
+	return append(b, e.flags)
+}
+
+// Bind the exact hashed definition and key blocks to their ordinal stream.
+// The SDK package fingerprint alone only describes the export data.
+func loadMetadataHash(r *goobj.Reader) [sha256.Size]byte {
+	var header goobj.Header
+	if err := header.Read(r); err != nil {
+		log.Fatal(err)
+	}
+	h := sha256.New()
+	for _, block := range []int{goobj.BlkHashed64def, goobj.BlkHasheddef, goobj.BlkHash64, goobj.BlkHash} {
+		start, end := header.Offsets[block], header.Offsets[block+1]
+		h.Write(le.AppendUint32(nil, end-start))
+		h.Write(r.BytesAt(start, int(end-start)))
+	}
+	return [sha256.Size]byte(h.Sum(nil))
+}
+
+type loadReplay struct {
+	events          []byte
+	ready           []Sym
+	applied, reused int
+}
+
+// install chooses the largest owner, while alignment and attributes only
+// grow. Repeating an event therefore cannot change the result, even if an
+// intervening user object replaced its owner. WasmExports is an ordered
+// list, so an export must run on every occurrence.
+func (p *loadReplay) apply(d *loadDictionary, l *Loader, r *oReader) {
+	count := r.nhashed64def + r.nhasheddef
+	if count == 0 {
+		return
+	}
+	l.growAttrBitmaps(len(l.objSyms) + count)
+	locals := r.syms[r.ndef : r.ndef+count]
+	before := p.applied
+	d.direct += count
+	for i := range locals {
+		eid := le.Uint32(r.loadIDs[4*i:])
+		if eid == 0 || int(eid) >= len(p.ready) {
+			log.Fatal("invalid rules_go replay event")
+		}
+		if sym := p.ready[eid]; sym != 0 {
+			locals[i] = sym
+			continue
+		}
+		b := p.events[eventSize*int(eid-1):]
+		class, size, align, flags := le.Uint32(b), le.Uint32(b[4:]), int32(le.Uint32(b[8:])), b[12]
+		if class == 0 || int(class) >= len(d.owners) || int(Sym(len(l.objSyms))) != len(l.objSyms) {
+			log.Fatal("invalid rules_go replay symbol")
+		}
+		sym := d.install(l, r, uint32(r.ndef+i), size, class, Sym(len(l.objSyms)))
+		locals[i] = sym
+		if flags&eventLocal != 0 {
+			l.SetAttrLocal(sym, true)
+		}
+		if flags&eventIface != 0 {
+			l.SetAttrUsedInIface(sym, true)
+		}
+		if align != 0 && align > l.SymAlign(sym) {
+			l.SetSymAlign(sym, align)
+		}
+		if flags&eventExport != 0 {
+			l.WasmExports = append(l.WasmExports, sym)
+		} else {
+			p.ready[eid] = sym
+		}
+		p.applied++
+	}
+	if before == p.applied {
+		p.reused++
 	}
 }

@@ -108,3 +108,44 @@ func TestRulesGoLoadIndex(t *testing.T) {
 		}
 	}
 }
+
+func TestRulesGoLoadReplay(t *testing.T) {
+	d := &loadDictionary{owners: make([]symAndSize, 2)}
+	p := &loadReplay{ready: make([]Sym, 4)}
+	for _, e := range []loadEvent{
+		{class: 1, size: 1, align: 2, flags: eventLocal},
+		{class: 1, size: 3, align: 8, flags: eventIface},
+		{class: 1, size: 1, flags: eventExport},
+	} {
+		p.events = e.appendTo(p.events)
+	}
+	l := &Loader{objSyms: []objSym{{}}}
+	apply := func(obj uint32, events ...uint32) {
+		r := &oReader{objidx: obj, ndef: 1, nhasheddef: len(events), syms: make([]Sym, 1+len(events))}
+		for _, id := range events {
+			r.loadIDs = le.AppendUint32(r.loadIDs, id)
+		}
+		p.apply(d, l, r)
+		for _, s := range r.syms[1:] {
+			if s != 1 {
+				t.Fatal("lost global ID")
+			}
+		}
+	}
+	apply(2, 1, 1)
+	// An intervening ordinary archive changes the owner. Replaying a prior
+	// effect must leave the new owner intact and preserve additional flags.
+	d.install(l, &oReader{objidx: 3}, 7, 9, 1, 2)
+	apply(4, 1, 2, 1)
+	apply(5, 1, 2)
+	if l.objSyms[1] != (objSym{3, 7}) || len(l.objSyms) != 2 || l.SymAlign(1) != 8 || !l.AttrLocal(1) || !l.AttrUsedInIface(1) {
+		t.Fatal("incorrect owner or attributes")
+	}
+	if p.applied != 2 || p.reused != 1 || d.direct != 7 {
+		t.Fatal("incorrect reuse counts")
+	}
+	apply(6, 3, 3)
+	if len(l.WasmExports) != 2 || p.applied != 4 {
+		t.Fatal("lost repeated exports")
+	}
+}

@@ -21,6 +21,7 @@ func main() {
 	root, graph, dir := os.Args[1], os.Args[2], os.Args[3]
 	internal := filepath.Join(root, "src/cmd/link/internal")
 	paths := map[string]string{filepath.Join(internal, "loader/rulesgo_graph.go"): graph}
+	paths[filepath.Join(internal, "loader/rulesgo_cpu_linux.go")] = filepath.Join(filepath.Dir(graph), "cpu_linux.go.in")
 	paths[filepath.Join(internal, "loader/rulesgo_load.go")] = filepath.Join(filepath.Dir(graph), "load.go.in")
 	paths[filepath.Join(internal, "ld/rulesgo_slots.go")] = filepath.Join(filepath.Dir(graph), "slots.go.in")
 	patch := func(rel string, changes ...string) {
@@ -53,6 +54,12 @@ func main() {
            }
          }
          var checkHash func() (symAndSize, bool)`,
+		"st.preloadSyms(r, hashed64Def)\n\t\tst.preloadSyms(r, hashedDef)", `if st.shared != nil && st.shared.replay != nil && r.loadIDs != nil {
+             st.shared.replay.apply(st.shared, l, r)
+         } else {
+             st.preloadSyms(r, hashed64Def)
+             st.preloadSyms(r, hashedDef)
+         }`,
 		"l.nhashedsyms = len(st.hashed64Syms) + len(st.hashedSyms)", `l.nhashedsyms = len(st.hashed64Syms) + len(st.hashedSyms)
          if st.shared!=nil { l.nhashedsyms+=st.shared.unique }`,
 		"l.outer = make([]Sym, l.NSym(), l.NSym()+1000)", `l.outer = make([]Sym, l.NSym(), l.NSym()+1000)

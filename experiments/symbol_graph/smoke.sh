@@ -79,6 +79,33 @@ b = json.load(open("indexed.json"))
 assert b["archives"] == 1 and b["direct"] > 0
 assert all(a[k] == b[k] for k in ("definitions", "hashed", "unique_hashed"))
 PYTHON
+./graphlink -rulesgo-index-replay . first.replay
+./graphlink -rulesgo-index-replay . second.replay
+cmp first.replay second.replay
+textlink -rulesgo-load-root . -rulesgo-load-index first.replay -rulesgo-load-stats replay.json
+cmp stock replay
+test "$(./replay)" = '42 graph'
+python3 - <<'PYTHON'
+import json
+a = json.load(open("indexed.json"))
+b = json.load(open("replay.json"))
+assert all(a[k] == b[k] for k in a)
+assert b["events_applied"] + b["events_reused"] == b["direct"]
+PYTHON
+# A valid checksum on a snapshot from an incompatible object must not
+# bypass the metadata check, even when the ordinal count is unchanged.
+python3 - <<'PYTHON'
+import hashlib, struct
+b = bytearray(open("second.replay", "rb").read())
+read = lambda i: struct.unpack_from("<I", b, i)[0]
+i = 15 + read(7) * 17 + read(11) * 4
+i += 4 + read(i) * 13
+b[i + 16 + read(i)] ^= 1
+b[-32:] = hashlib.sha256(b[:-32]).digest()
+open("second.replay", "wb").write(b)
+PYTHON
+if textlink -rulesgo-load-root . -rulesgo-load-index second.replay 2> error; then echo 'stale replay accepted' >&2; exit 1; fi
+grep -q 'stale load replay' error
 printf x >>second.idx
 if textlink -rulesgo-load-root . -rulesgo-load-index second.idx 2> error; then echo 'corrupt index accepted' >&2; exit 1; fi
 grep -q 'invalid rules_go load index' error
@@ -133,5 +160,5 @@ key = pathlib.Path(sys.argv[1]) / "src/cmd/link/internal/loader/rulesgo_reach_te
 data["Replace"][str(key)] = str(pathlib.Path(sys.argv[2]) / "reach_test.go.in")
 pathlib.Path("tests.json").write_text(json.dumps(data))
 PYTHON
-GRAPH_TEST_ARCHIVE="$d/main.a" "$go" test -vet=off -count=1 -overlay="$d/tests.json" -run '^TestRulesGo(Reachability|LoadIndex)$' cmd/link/internal/loader
+GRAPH_TEST_ARCHIVE="$d/main.a" "$go" test -vet=off -count=1 -overlay="$d/tests.json" -run '^TestRulesGo(Reachability|LoadIndex|LoadReplay)$' cmd/link/internal/loader
 printf 'PASS\n'

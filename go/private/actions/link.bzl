@@ -154,10 +154,11 @@ def emit_link(
     if relocs and (dwarf or graph_link or getattr(go._ctx.file, "link_seed", None) or "go_link_save" in go._ctx.features):
         fail("go_link_relocs requires ordinary archives without graph, DWARF or seed features")
     prelink = go.declare_directory(go, path = executable.basename + ".prelink") if split_link or relocs else None
-    load_index = getattr(go.stdlib, "_load_index", None)
+    replay = "go_link_replay" in go._ctx.features and "go_link_replay" not in go._ctx.disabled_features
+    load_index = getattr(go.stdlib, "_replay_index" if replay else "_load_index", None)
     load_enabled = "go_link_load" in go._ctx.features and "go_link_load" not in go._ctx.disabled_features
     load_control = "go_link_load_control" in go._ctx.features and "go_link_load_control" not in go._ctx.disabled_features
-    measure_load = (load_enabled or load_control) and load_index != None and graph_linker != None and go.sdk.version == "1.26.10" and go.mode.goarch == "amd64"
+    measure_load = (replay or load_enabled or load_control) and load_index != None and graph_linker != None and go.sdk.version == "1.26.10" and go.mode.goarch == "amd64"
     plan_link = (
         (measure_load or relocs or graph_link or fragments or dwarf or "go_link_plan" in go._ctx.features) and
         "go_link_plan" not in go._ctx.disabled_features and
@@ -388,7 +389,7 @@ def emit_link(
             if not (graph_link or fragments or relocs):
                 extra_inputs.append(graph_linker)
                 builder_args.add("-graph_linker", graph_linker)
-            if load_enabled:
+            if load_enabled or replay:
                 extra_inputs.append(load_index)
                 tool_args.add("-rulesgo-load-root", go.stdlib.root_file.path)
                 tool_args.add("-rulesgo-load-index", load_index)
