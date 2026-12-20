@@ -157,8 +157,20 @@ def _build_stdlib(go):
     # Like GoStdlib, one tree action per standard library configuration.
     # It runs only if a reachability-enabled GoLink requests the result.
     std_graphs = None
+    load_index = None
     graph_linker = getattr(go.toolchain, "_symbol_linker", None)
     if graph_linker and go.mode.goos == "linux" and go.mode.goarch == "amd64":
+        # A single immutable definition index shared by all consumers of pkg.
+        # Bazel prunes the action unless an opted-in link uses the index.
+        load_index = go.declare_file(go, "stdlib.loadidx")
+        go.actions.run(
+            inputs = [pkg],
+            outputs = [load_index],
+            executable = graph_linker,
+            arguments = ["-rulesgo-index-load", pkg.path, load_index.path],
+            mnemonic = "GoStdlibLoadIndex",
+            toolchain = GO_TOOLCHAIN_LABEL,
+        )
         std_graphs = go.declare_directory(go, path = "stdlib.symgraphs")
         go.actions.run(
             inputs = [pkg],
@@ -170,6 +182,7 @@ def _build_stdlib(go):
         )
     return GoStdLib(
         _symbol_graphs = std_graphs,
+        _load_index = load_index,
         _list_json = list_json,
         # runtime/cgo records CGO_LDFLAGS from this configuration in its
         # package metadata. Keep the matching C++ toolchain files available

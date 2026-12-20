@@ -62,6 +62,26 @@ cmp stock cached
 textlink(){
  ./graphlink -o replay -importcfg cfg "$@" main.a
 }
+# Treat the fixture archive as the indexed tree. Imported objects arrive
+# through the ordinary path and can still select a shared definition.
+./graphlink -rulesgo-index-load . first.idx
+./graphlink -rulesgo-index-load . second.idx
+cmp first.idx second.idx
+textlink -rulesgo-load-stats control.json
+cmp stock replay
+textlink -rulesgo-load-root . -rulesgo-load-index first.idx -rulesgo-load-stats indexed.json
+cmp stock replay
+test "$(./replay)" = '42 graph'
+python3 - <<'PYTHON'
+import json
+a = json.load(open("control.json"))
+b = json.load(open("indexed.json"))
+assert b["archives"] == 1 and b["direct"] > 0
+assert all(a[k] == b[k] for k in ("definitions", "hashed", "unique_hashed"))
+PYTHON
+printf x >>second.idx
+if textlink -rulesgo-load-root . -rulesgo-load-index second.idx 2> error; then echo 'corrupt index accepted' >&2; exit 1; fi
+grep -q 'invalid rules_go load index' error
 textlink -rulesgo-save dense.rgpc
 cmp stock replay
 textlink -rulesgo-slots -rulesgo-save first.rgpc
@@ -113,5 +133,5 @@ key = pathlib.Path(sys.argv[1]) / "src/cmd/link/internal/loader/rulesgo_reach_te
 data["Replace"][str(key)] = str(pathlib.Path(sys.argv[2]) / "reach_test.go.in")
 pathlib.Path("tests.json").write_text(json.dumps(data))
 PYTHON
-GRAPH_TEST_ARCHIVE="$d/main.a" "$go" test -vet=off -count=1 -overlay="$d/tests.json" -run '^TestRulesGoReachability$' cmd/link/internal/loader
+GRAPH_TEST_ARCHIVE="$d/main.a" "$go" test -vet=off -count=1 -overlay="$d/tests.json" -run '^TestRulesGo(Reachability|LoadIndex)$' cmd/link/internal/loader
 printf 'PASS\n'

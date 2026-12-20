@@ -1,0 +1,313 @@
+// Compiled into cmd/link/internal/loader by the Go 1.26.10 overlay.
+package loader
+
+import (
+	"bytes"
+	"cmd/internal/archive"
+	"cmd/internal/goobj"
+	"crypto/sha256"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io/fs"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+var (
+	loadIndexPath = flag.String("rulesgo-load-index", "", "standard library symbol classes")
+	loadRoot      = flag.String("rulesgo-load-root", "", "declared standard library package tree")
+	loadStatsPath = flag.String("rulesgo-load-stats", "", "LoadSyms timing and resolution counts")
+)
+
+const loadMagic = "RGLD01\n"
+
+// The SDK has distinct 64-bit and 128-bit namespaces. Preserve both, even
+// if all the high bytes in the larger key happen to be zero.
+type loadKey [17]byte
+
+func definitionKey(r *goobj.Reader, short, idx uint32) (k loadKey) {
+	if idx < short {
+		le.PutUint64(k[:], r.Hash64(idx))
+	} else {
+		copy(k[:], r.Hash(idx - short)[:])
+		k[16] = 1
+	}
+	return
+}
+
+// Only the probe start uses a mixed value. Every probe compares the
+// complete SDK key, and the per-link table holds the current owner.
+func (k loadKey) bucket(mask uint32) uint32 {
+	x := le.Uint64(k[:]) ^ le.Uint64(k[8:]) ^ uint64(k[16])
+	x ^= x >> 33
+	x *= 0xff51afd7ed558ccd
+	x ^= x >> 33
+	return uint32(x) & mask
+}
+
+func init() {
+	if len(os.Args) == 4 && os.Args[1] == "-rulesgo-index-load" {
+		if err := buildLoadIndex(os.Args[2], os.Args[3]); err != nil {
+			log.Fatal(err)
+		}
+		os.Exit(0)
+	}
+}
+
+func buildLoadIndex(root, out string) error {
+	ids := map[loadKey]uint32{}
+	var keys, objects []byte
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasSuffix(path, ".a") {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		ar, err := archive.Parse(f, false)
+		if err != nil {
+			return err
+		}
+		for _, e := range ar.Entries {
+			if e.Type != archive.EntryGoObj {
+				continue
+			}
+			b := make([]byte, e.Obj.Size)
+			if _, err = f.ReadAt(b, e.Obj.Offset); err != nil {
+				return err
+			}
+			r := goobj.NewReaderFromBytes(b, true)
+			if r == nil {
+				return fmt.Errorf("invalid Go object in %s", path)
+			}
+			count := uint32(r.NHashed64def() + r.NHasheddef())
+			objects = le.AppendUint32(objects, uint32(len(rel)))
+			objects = append(objects, rel...)
+			objects = le.AppendUint64(objects, uint64(e.Obj.Offset))
+			objects = le.AppendUint32(objects, count)
+			for i := uint32(0); i < count; i++ {
+				k := definitionKey(r, uint32(r.NHashed64def()), i)
+				id := ids[k]
+				if id == 0 {
+					id = uint32(len(ids) + 1)
+					ids[k] = id
+					keys = append(keys, k[:]...)
+				}
+				objects = le.AppendUint32(objects, id)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	n := uint32(len(ids))
+	size := uint32(1)
+	for size <= n+n/2 {
+		size *= 2
+	}
+	slots := make([]uint32, size)
+	for id := uint32(1); id <= n; id++ {
+		key := loadKey(keys[17*(id-1):])
+		i := key.bucket(size - 1)
+		for slots[i] != 0 {
+			i = (i + 1) & (size - 1)
+		}
+		slots[i] = id
+	}
+	data := le.AppendUint32([]byte(loadMagic), n)
+	data = le.AppendUint32(data, size)
+	for _, id := range slots {
+		data = le.AppendUint32(data, id)
+	}
+	data = append(data, keys...)
+	data = append(data, objects...)
+	sum := sha256.Sum256(data)
+	return os.WriteFile(out, append(data, sum[:]...), 0666)
+}
+
+type loadObject struct {
+	path   string
+	offset int64
+}
+type loadDictionary struct {
+	table, keys                        []byte
+	mask                               uint32
+	owners                             []symAndSize
+	objects                            map[loadObject][]byte
+	unique, direct, imported, replaced int
+}
+
+func parseLoadIndex(data []byte) (*loadDictionary, error) {
+	bad := fmt.Errorf("invalid rules_go load index")
+	if len(data) < len(loadMagic)+8+sha256.Size || !bytes.HasPrefix(data, []byte(loadMagic)) {
+		return nil, bad
+	}
+	end := len(data) - sha256.Size
+	if sha256.Sum256(data[:end]) != [32]byte(data[end:]) {
+		return nil, bad
+	}
+	b := data[len(loadMagic):end]
+	n, size := int(le.Uint32(b)), int(le.Uint32(b[4:]))
+	b = b[8:]
+	if size <= n || size&(size-1) != 0 || 4*size+17*n > len(b) {
+		return nil, bad
+	}
+	d := &loadDictionary{mask: uint32(size - 1), table: b[:4*size], keys: b[4*size : 4*size+17*n], owners: make([]symAndSize, n+1), objects: make(map[loadObject][]byte)}
+	b = b[4*size+17*n:]
+	for len(b) > 0 {
+		if len(b) < 16 {
+			return nil, bad
+		}
+		width := int(le.Uint32(b))
+		if width == 0 || width > len(b)-16 {
+			return nil, bad
+		}
+		key := loadObject{string(b[4 : 4+width]), int64(le.Uint64(b[4+width:]))}
+		count := int(le.Uint32(b[12+width:]))
+		b = b[16+width:]
+		if _, ok := d.objects[key]; ok || count > len(b)/4 {
+			return nil, bad
+		}
+		d.objects[key] = b[:4*count]
+		b = b[4*count:]
+	}
+	return d, nil
+}
+
+func (d *loadDictionary) matches(id uint32, k loadKey) bool {
+	return id != 0 && int(id) < len(d.owners) && loadKey(d.keys[17*int(id-1):]) == k
+}
+
+func (d *loadDictionary) class(r *oReader, li uint32) uint32 {
+	idx := li - uint32(r.ndef)
+	key := definitionKey(r.Reader, uint32(r.nhashed64def), idx)
+	if r.loadIDs != nil {
+		id := le.Uint32(r.loadIDs[4*idx:])
+		if !d.matches(id, key) {
+			log.Fatalf("rules_go: mismatched load plan for %s", r.loadFile)
+		}
+		d.direct++
+		return id
+	}
+	// A user archive may precede the SDK object defining the same data.
+	// Give both the identical class ID from the start, regardless of order.
+	i := key.bucket(d.mask)
+	for probes := uint32(0); probes <= d.mask; probes++ {
+		id := le.Uint32(d.table[4*i:])
+		if id == 0 {
+			return 0
+		}
+		if d.matches(id, key) {
+			d.imported++
+			return id
+		}
+		i = (i + 1) & d.mask
+	}
+	log.Fatal("invalid rules_go load table")
+	return 0
+}
+
+func (d *loadDictionary) install(l *Loader, r *oReader, li, size, id uint32, next Sym) Sym {
+	v := &d.owners[id]
+	if v.sym == 0 {
+		l.objSyms = append(l.objSyms, objSym{r.objidx, li})
+		*v = symAndSize{next, size}
+		d.unique++
+	} else if size > v.size {
+		// A larger zero-extended definition wins, preserving its global ID.
+		l.objSyms[v.sym] = objSym{r.objidx, li}
+		v.size = size
+		d.replaced++
+	}
+	return v.sym
+}
+
+type loadTimer struct {
+	start                           time.Time
+	setup                           time.Duration
+	index                           *loadDictionary
+	archives, objects, defs, hashed int
+}
+
+func startLoad(l *Loader) loadTimer {
+	var t loadTimer
+	if *loadStatsPath == "" && *loadIndexPath == "" {
+		return t
+	}
+	t.start = time.Now()
+	if *loadIndexPath != "" {
+		data, err := os.ReadFile(*loadIndexPath)
+		if err != nil {
+			log.Fatal(err)
+		}
+		t.index, err = parseLoadIndex(data)
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
+	seen := map[string]bool{}
+	for _, r := range l.objs[goObjStart:] {
+		t.defs += r.NAlldef()
+		t.hashed += r.nhashed64def + r.nhasheddef
+		if t.index == nil {
+			continue
+		}
+		path, err := filepath.Rel(absolute(*loadRoot), absolute(r.loadFile))
+		if err != nil || !filepath.IsLocal(path) {
+			continue
+		}
+		ids, ok := t.index.objects[loadObject{path, r.loadOffset}]
+		if !ok || len(ids) != 4*(r.nhashed64def+r.nhasheddef) {
+			log.Fatalf("rules_go: missing or stale load index for %s", path)
+		}
+		r.loadIDs = ids
+		seen[path] = true
+		t.objects++
+	}
+	t.archives = len(seen)
+	t.setup = time.Since(t.start)
+	return t
+}
+
+func (t loadTimer) write(l *Loader) {
+	if t.start.IsZero() {
+		return
+	}
+	elapsed := time.Since(t.start)
+	for _, r := range l.objs[goObjStart:] {
+		r.loadIDs = nil
+	}
+	if *loadStatsPath == "" {
+		return
+	}
+	// Keep timestamps out of declared outputs so AC entries are deterministic.
+	fmt.Fprintf(os.Stderr, "rulesgo_load %s %d %d\n", filepath.Base(*loadStatsPath), elapsed.Nanoseconds(), t.setup.Nanoseconds())
+	stats := map[string]int64{"definitions": int64(t.defs), "hashed": int64(t.hashed), "unique_hashed": int64(l.nhashedsyms), "archives": int64(t.archives), "objects": int64(t.objects)}
+	if d := t.index; d != nil {
+		stats["direct"] = int64(d.direct)
+		stats["external_matches"] = int64(d.imported)
+		stats["indexed_unique"] = int64(d.unique)
+		stats["replaced"] = int64(d.replaced)
+	}
+	b, err := json.Marshal(stats)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err = os.WriteFile(*loadStatsPath, b, 0666); err != nil {
+		log.Fatal(err)
+	}
+}

@@ -77,3 +77,34 @@ func TestRulesGoReachability(t *testing.T) {
 		t.Fatal("oversized closure accepted")
 	}
 }
+
+func TestRulesGoLoadIndex(t *testing.T) {
+	// Same low 64 bits do not merge keys from the two SDK namespaces.
+	var short, long loadKey
+	short[1], long[1], long[16] = 42, 42, 1
+	d := &loadDictionary{keys: append(short[:], long[:]...), owners: make([]symAndSize, 3)}
+	if !d.matches(1, short) || !d.matches(2, long) || d.matches(1, long) || d.matches(2, short) || d.matches(0, short) {
+		t.Fatal("mixed namespaces")
+	}
+	// The first owner wins ties. A larger zero-extended value replaces its
+	// owner but retains the original index, including when a user object wins.
+	for _, order := range [][2]uint32{{3, 4}, {4, 3}} {
+		d.owners = make([]symAndSize, 3)
+		l := &Loader{objSyms: []objSym{{}}}
+		a, b := &oReader{objidx: order[0]}, &oReader{objidx: order[1]}
+		if d.install(l, a, 6, 2, 1, 1) != 1 || d.install(l, b, 7, 2, 1, 2) != 1 || l.objSyms[1].objidx != a.objidx {
+			t.Fatal("unstable owner on tie")
+		}
+		if d.install(l, b, 8, 7, 1, 2) != 1 || l.objSyms[1] != (objSym{b.objidx, 8}) || len(l.objSyms) != 2 {
+			t.Fatal("failed to replace shorter definition")
+		}
+		if d.install(l, a, 9, 3, 2, 2) != 2 || len(l.objSyms) != 3 {
+			t.Fatal("independent owner missing")
+		}
+	}
+	for _, b := range [][]byte{nil, []byte(loadMagic), make([]byte, 128)} {
+		if _, err := parseLoadIndex(b); err == nil {
+			t.Fatal("accepted invalid load index")
+		}
+	}
+}

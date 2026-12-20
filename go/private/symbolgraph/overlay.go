@@ -21,6 +21,7 @@ func main() {
 	root, graph, dir := os.Args[1], os.Args[2], os.Args[3]
 	internal := filepath.Join(root, "src/cmd/link/internal")
 	paths := map[string]string{filepath.Join(internal, "loader/rulesgo_graph.go"): graph}
+	paths[filepath.Join(internal, "loader/rulesgo_load.go")] = filepath.Join(filepath.Dir(graph), "load.go.in")
 	paths[filepath.Join(internal, "ld/rulesgo_slots.go")] = filepath.Join(filepath.Dir(graph), "slots.go.in")
 	patch := func(rel string, changes ...string) {
 		path := filepath.Join(internal, rel)
@@ -38,9 +39,26 @@ func main() {
 		paths[path] = out
 	}
 	patch("loader/loader.go",
-		"type oReader struct {", "type oReader struct {\n graph *objectGraph",
+		"type oReader struct {", "type oReader struct {\n graph *objectGraph\n loadFile string\n loadOffset int64\n loadIDs []byte",
+		"type loadState struct {", "type loadState struct {\n shared *loadDictionary",
+		"var symSize, hashedSize, hashed64Size int", `finishLoad:=startLoad(l)
+        var symSize, hashedSize, hashed64Size int`,
+		"hashedSize += r.nhasheddef / 2", `if r.loadIDs!=nil { continue }
+        hashedSize += r.nhasheddef / 2`,
+		"st := loadState{", `st := loadState{
+        shared:finishLoad.index,`,
+		"var checkHash func() (symAndSize, bool)", `if st.shared!=nil {
+           if id:=st.shared.class(r,li); id!=0 {
+             return st.shared.install(l,r,li,osym.Siz(),id,i)
+           }
+         }
+         var checkHash func() (symAndSize, bool)`,
+		"l.nhashedsyms = len(st.hashed64Syms) + len(st.hashedSyms)", `l.nhashedsyms = len(st.hashed64Syms) + len(st.hashedSyms)
+         if st.shared!=nil { l.nhashedsyms+=st.shared.unique }`,
+		"l.outer = make([]Sym, l.NSym(), l.NSym()+1000)", `l.outer = make([]Sym, l.NSym(), l.NSym()+1000)
+         finishLoad.write(l)`,
 		"roObject, readonly, err := f.Slice", "graphOffset := f.Offset()\n roObject, readonly, err := f.Slice",
-		"l.addObj(lib.Pkg, or)", "or.graph = loadGraph(f.File().Name(),graphOffset,roObject,or.NAlldef())\n l.addObj(lib.Pkg, or)",
+		"l.addObj(lib.Pkg, or)", "if *loadIndexPath!=\"\" { or.loadFile=f.File().Name(); or.loadOffset=graphOffset }\n or.graph = loadGraph(f.File().Name(),graphOffset,roObject,or.NAlldef())\n l.addObj(lib.Pkg, or)",
 		"// load flags of package refs", `// load flags of package refs
   if r.graph != nil {
    for _, ref := range r.graph.iface { l.SetAttrUsedInIface(l.resolve(r,ref),true) }

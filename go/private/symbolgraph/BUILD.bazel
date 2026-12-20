@@ -2,4 +2,5 @@ exports_files([
     "overlay.go",
     "graph.go.in",
     "slots.go.in",
+    "load.go.in",
 ])
