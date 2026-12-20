@@ -341,3 +341,72 @@ func TestDeferredSections(t *testing.T) {
 		}
 	}
 }
+
+func TestDebugDestinations(t *testing.T) {
+	dir := t.TempDir()
+	le := binary.LittleEndian
+	extents := map[string]hostExtent{}
+	var paths, patches []string
+	for i, name := range debugTargets {
+		extents[name] = hostExtent{uint64(i * 100), 200}
+		paths = append(paths, filepath.Join(dir, name+".base"))
+		patches = append(patches, filepath.Join(dir, name+".patch"))
+	}
+	if err := saveDebugBases(paths, extents); err != nil {
+		t.Fatal(err)
+	}
+	for i, name := range debugTargets {
+		tag := byte(i + 1)
+		base, err := os.ReadFile(paths[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan := append([]byte("RDS2"), tag)
+		switch name {
+		case ".debug_info":
+			plan = le.AppendUint32(plan, 7)
+			plan = le.AppendUint32(plan, 0)
+		case ".debug_line":
+			plan = le.AppendUint32(plan, 2)
+			plan = le.AppendUint32(plan, 12)
+		}
+		patch, err := resolveDebugRefs(plan, base)
+		if err != nil || len(patch) != len(plan) || !bytes.Equal(patch[:5], append([]byte("RDP2"), tag)) {
+			t.Fatalf("destination %s: %x %v", name, patch, err)
+		}
+		if err := os.WriteFile(patches[i], patch, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := resolveDebugRefs(append(plan, 0), base); err == nil {
+			t.Fatal("accepted truncated plan")
+		}
+		maxAdd := le.AppendUint32(le.AppendUint32(bytes.Clone(plan[:5]), 0), ^uint32(0))
+		if _, err := resolveDebugRefs(maxAdd, base); (err != nil) != (i > 0) {
+			t.Fatalf("wrong overflow check for %s: %v", name, err)
+		}
+		base[4]++
+		if _, err := resolveDebugRefs(plan, base); err == nil {
+			t.Fatal("accepted another destination's base")
+		}
+	}
+	info := make([]byte, 11)
+	if err := fillDebugRefs(info, patches, true); err != nil || le.Uint32(info[2:]) != 212 || le.Uint32(info[7:]) != 0 {
+		t.Fatalf("interleaved writes: %x %v", info, err)
+	}
+	if fillDebugRefs(make([]byte, 11), patches[:5], true) == nil {
+		t.Fatal("missing destination")
+	}
+	patches[0], patches[1] = patches[1], patches[0]
+	if fillDebugRefs(make([]byte, 11), patches, true) == nil {
+		t.Fatal("accepted swapped patches")
+	}
+	patches[0], patches[1] = patches[1], patches[0]
+	// Partially overlap the first destination's zero write across a byte boundary.
+	b := le.AppendUint32(le.AppendUint32([]byte("RDP2\x03"), 5), 212)
+	if err := os.WriteFile(patches[2], b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if fillDebugRefs(make([]byte, 11), patches, true) == nil {
+		t.Fatal("accepted overlap with zero write")
+	}
+}

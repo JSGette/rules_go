@@ -91,17 +91,17 @@ func main() {
  if *pcRecipe!="" { findSite=pcPlacement(ldr,s,size); return }`)
 	patch("ld/elf.go",
 		"func elfrelocsect(ctxt *Link, out *OutBuf, sect *sym.Section, syms []loader.Sym) {", `func elfrelocsect(ctxt *Link, out *OutBuf, sect *sym.Section, syms []loader.Sym) {
- var refs []byte
- if *sectionRefs!="" && sect.Name==".debug_info" {
-    refs=[]byte("RDS1")
-    defer func(){saveSectionFile(*sectionRefs,refs)}()
+ var refs debugPlans
+ if len(sectionRefs)>0 && sect.Name==".debug_info" {
+    refs=newDebugPlans()
+    defer refs.save()
  }`,
 		"rr, ok := extreloc(ctxt, ldr, s, r)", `if refs!=nil {
-    if tag:=sectionTag(ldr,r);tag!=0 {refs=addSectionRef(refs,ldr,s,r,tag);continue}
+    if tag:=sectionTag(ldr,r);tag!=0 {refs.add(ldr,s,r,tag);continue}
  }
  rr, ok := extreloc(ctxt, ldr, s, r)`)
 	patch("ld/data.go",
-		"if !target.IsDarwin() {\n\t\t\t\t\tnExtReloc++", `if !target.IsDarwin() && !(*sectionRefs!="" && ldr.SymSect(s).Name==".debug_info" && sectionTag(ldr,r)!=0) {
+		"if !target.IsDarwin() {\n\t\t\t\t\tnExtReloc++", `if !target.IsDarwin() && !(len(sectionRefs)>0 && ldr.SymSect(s).Name==".debug_info" && sectionTag(ldr,r)!=0) {
  nExtReloc++`,
 		"o = 0\n\t\t\tif rs != 0 {\n\t\t\t\to = ldr.SymValue(rs)", `if relocPlans != nil && siz == 4 && !weak && (rt == objabi.R_CALL || rt == objabi.R_PCREL) && rst == sym.STEXT && deferRel32(ldr,s,rs,off,r.Add()) {
              continue

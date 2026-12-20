@@ -11,7 +11,7 @@ import (
 
 // An empty flag leaves the original SDK generators and ELF records intact.
 var (
-	sectionRefs        = flag.String("rulesgo-debug-refs", "", "DWARF section references")
+	sectionRefs        []string
 	pcRecipe           = flag.String("rulesgo-pc-plan", "", "PC lookup inputs")
 	pcSites            = flag.String("rulesgo-pc-sites", "", "Go object PC placements")
 	funcSite, findSite [2]uint32 // distinct generators, joined by asmb
@@ -46,16 +46,52 @@ func sectionTag(l *loader.Loader, r loader.Reloc) byte {
 	return 0
 }
 
-func addSectionRef(b []byte, l *loader.Loader, s loader.Sym, r loader.Reloc, tag byte) []byte {
+func init() {
+	flag.Func("rulesgo-debug-refs", "DWARF section references, in sectionTag order", func(path string) error {
+		sectionRefs = append(sectionRefs, path)
+		return nil
+	})
+}
+
+type debugPlans [][]byte
+
+func newDebugPlans() debugPlans {
+	if len(sectionRefs) == 1 {
+		return debugPlans{[]byte("RDS1")}
+	}
+	if len(sectionRefs) != 6 {
+		Exitf("expected six DWARF destination plans")
+	}
+	plans := make(debugPlans, len(sectionRefs))
+	for i := range plans {
+		plans[i] = append([]byte("RDS2"), byte(i+1))
+	}
+	return plans
+}
+
+func (plans debugPlans) save() {
+	for i, b := range plans {
+		saveSectionFile(sectionRefs[i], b)
+	}
+}
+
+func (plans debugPlans) add(l *loader.Loader, s loader.Sym, r loader.Reloc, tag byte) {
 	t := r.Sym()
 	off := l.SymValue(s) - int64(l.SymSect(s).Vaddr) + int64(r.Off())
 	add := l.SymValue(t) - int64(l.SymSect(t).Vaddr) + r.Add()
 	if off < 0 || off > 1<<32-4 || add < 0 || add > 1<<32-1 {
 		Exitf("unsupported DWARF reference at %d with addend %d", off, add)
 	}
-	b = binary.LittleEndian.AppendUint32(b, uint32(off))
+	i := 0
+	if len(plans) > 1 {
+		i = int(tag) - 1
+	}
+	b := binary.LittleEndian.AppendUint32(plans[i], uint32(off))
 	b = binary.LittleEndian.AppendUint32(b, uint32(add))
-	return append(b, tag)
+	if len(plans) == 1 {
+		b = append(b, tag)
+	}
+	plans[i] = b
 }
 
 func pcPlacement(l *loader.Loader, s loader.Sym, n int64) [2]uint32 {

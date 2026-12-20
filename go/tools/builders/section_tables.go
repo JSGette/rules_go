@@ -14,35 +14,65 @@ import (
 // starts affect the arithmetic. Sizes are validated at map capture instead.
 var debugTargets = [...]string{".debug_info", ".debug_abbrev", ".debug_line", ".debug_rnglists", ".debug_loclists", ".debug_addr"}
 
-func saveDebugBases(path string, extents map[string]hostExtent) error {
+func saveDebugBases(paths []string, extents map[string]hostExtent) error {
 	b := []byte("RDB1")
-	for _, name := range debugTargets {
+	for i, name := range debugTargets {
 		extent := extents[name]
 		if extent.Size == 0 || extent.Start > 1<<32-1 {
 			return fmt.Errorf("missing or invalid host placement for %s", name)
 		}
+		if len(paths) > 1 {
+			b = append([]byte("RDB2"), byte(i+1))
+		}
 		b = binary.LittleEndian.AppendUint32(b, uint32(extent.Start))
+		if len(paths) > 1 {
+			if err := os.WriteFile(paths[i], b, 0666); err != nil {
+				return err
+			}
+		}
 	}
-	return os.WriteFile(path, b, 0666)
+	if len(paths) == 1 {
+		return os.WriteFile(paths[0], b, 0666)
+	}
+	return nil
 }
 
-// RDS1: uint32 site, uint32 section-relative target, byte section tag.
-// RDP1: uint32 site, uint32 final section offset.
+// RDS1 stores a tag per record. RDS2 moves it into the header of each
+// destination's plan, base and patch, including for empty destinations.
+// Both use pairs of uint32 (site, addend) -> (site, section offset).
 func resolveDebugRefs(plan, bases []byte) ([]byte, error) {
-	if len(bases) != 4+4*len(debugTargets) || string(bases[:4]) != "RDB1" || len(plan) < 4 || string(plan[:4]) != "RDS1" || (len(plan)-4)%9 != 0 {
+	header, stride := 4, 9
+	var target byte
+	switch {
+	case len(plan) >= 4 && string(plan[:4]) == "RDS1" && len(bases) == 4+4*len(debugTargets) && string(bases[:4]) == "RDB1":
+		bases = bases[4:]
+	case len(plan) >= 5 && string(plan[:4]) == "RDS2" && len(bases) == 9 && string(bases[:4]) == "RDB2" && plan[4] == bases[4] && plan[4] > 0 && int(plan[4]) <= len(debugTargets):
+		header, stride, target = 5, 8, plan[4]
+		bases = bases[5:]
+	default:
 		return nil, fmt.Errorf("invalid DWARF relocation inputs")
 	}
+	if (len(plan)-header)%stride != 0 {
+		return nil, fmt.Errorf("truncated DWARF reference")
+	}
 	le := binary.LittleEndian
-	out := make([]byte, 4, 4+8*((len(plan)-4)/9))
+	out := make([]byte, header, header+8*((len(plan)-header)/stride))
 	copy(out, "RDP1")
+	if target != 0 {
+		out[3], out[4] = '2', target
+	}
 	var next uint64
-	for b := plan[4:]; len(b) > 0; b = b[9:] {
-		at, add, tag := uint64(le.Uint32(b)), uint64(le.Uint32(b[4:])), int(b[8])
-		if at < next || at > 1<<32-4 || tag < 1 || tag > len(debugTargets) {
+	for b := plan[header:]; len(b) > 0; b = b[stride:] {
+		at, add := uint64(le.Uint32(b)), uint64(le.Uint32(b[4:]))
+		index := 0
+		if target == 0 {
+			index = int(b[8]) - 1
+		}
+		if at < next || at > 1<<32-4 || index < 0 || index >= len(debugTargets) {
 			return nil, fmt.Errorf("bad DWARF reference at %#x", at)
 		}
 		next = at + 4
-		value := uint64(le.Uint32(bases[4*tag:])) + add
+		value := uint64(le.Uint32(bases[4*index:])) + add
 		if value > 1<<32-1 {
 			return nil, fmt.Errorf("DWARF reference overflow at %#x", at)
 		}
@@ -52,17 +82,60 @@ func resolveDebugRefs(plan, bases []byte) ([]byte, error) {
 	return out, nil
 }
 
+func fillDebugRefs(info []byte, paths []string, sharded bool) error {
+	if (!sharded && len(paths) != 1) || (sharded && len(paths) != len(debugTargets)) {
+		return fmt.Errorf("inconsistent DWARF patch inputs")
+	}
+	var touched []byte
+	if sharded {
+		touched = make([]byte, (len(info)+7)/8)
+	}
+	for i, path := range paths {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if !sharded {
+			return applyDebugRefs(info, b)
+		}
+		if len(b) < 5 || string(b[:4]) != "RDP2" || b[4] != byte(i+1) {
+			return fmt.Errorf("invalid DWARF patch for %s", debugTargets[i])
+		}
+		if err := applyDebugRecords(info, b[5:], touched); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func applyDebugRefs(info, b []byte) error {
-	if len(b) < 4 || string(b[:4]) != "RDP1" || (len(b)-4)%8 != 0 {
+	if len(b) < 4 || string(b[:4]) != "RDP1" {
 		return fmt.Errorf("invalid DWARF relocation patch")
 	}
+	return applyDebugRecords(info, b[4:], nil)
+}
+
+func applyDebugRecords(info, b, touched []byte) error {
+	if len(b)%8 != 0 {
+		return fmt.Errorf("truncated DWARF relocation patch")
+	}
 	var next uint64
-	for b = b[4:]; len(b) > 0; b = b[8:] {
+	for ; len(b) > 0; b = b[8:] {
 		at := uint64(binary.LittleEndian.Uint32(b))
 		if at < next || at+4 > uint64(len(info)) || binary.LittleEndian.Uint32(info[at:]) != 0 {
 			return fmt.Errorf("invalid DWARF relocation site %#x", at)
 		}
 		next = at + 4
+		// Different destinations may be interleaved and zero is a valid result.
+		if touched != nil {
+			for pos := at; pos < next; pos++ {
+				bit := byte(1 << (pos % 8))
+				if touched[pos/8]&bit != 0 {
+					return fmt.Errorf("overlapping DWARF relocation at %#x", at)
+				}
+				touched[pos/8] |= bit
+			}
+		}
 		copy(info[at:next], b[4:8])
 	}
 	return nil

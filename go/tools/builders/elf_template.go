@@ -27,6 +27,7 @@ const localRelocShards = 2
 type hostLayout struct {
 	Text, Info hostExtent
 	PC         *hostExtent `json:",omitempty"`
+	Sharded    bool        `json:",omitempty"`
 	Relocated  bool        `json:",omitempty"`
 }
 
@@ -141,7 +142,7 @@ func hostID(data []byte, verify bool) error {
 	return nil
 }
 
-func recordHostLayout(path, object, mapPath, output string, deferred bool, bases string) error {
+func recordHostLayout(path, object, mapPath, output string, deferred bool, bases []string) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -163,7 +164,7 @@ func recordHostLayout(path, object, mapPath, output string, deferred bool, bases
 		return err
 	}
 	var extents map[string]hostExtent
-	if bases != "" {
+	if len(bases) > 0 {
 		extents = map[string]hostExtent{".gopclntab": {}}
 		for _, name := range debugTargets {
 			extents[name] = hostExtent{}
@@ -176,12 +177,13 @@ func recordHostLayout(path, object, mapPath, output string, deferred bool, bases
 	if sec := f.Section(".debug_info"); sec.Flags != elf.SHF_COMPRESSED || sec.Addralign != 1 {
 		return fmt.Errorf("expected compressed .debug_info with unit alignment")
 	}
-	if bases != "" {
+	if len(bases) > 0 {
 		pc := extents[".gopclntab"]
 		if pc.Size == 0 {
 			return fmt.Errorf("missing gopclntab placement")
 		}
 		layout.PC = &pc
+		layout.Sharded = len(bases) > 1
 		if err = saveDebugBases(bases, extents); err != nil {
 			return err
 		}
@@ -197,7 +199,7 @@ func recordHostLayout(path, object, mapPath, output string, deferred bool, bases
 // Recompress only the changed section with the C toolchain's own BFD
 // implementation. The Go zlib encoder would produce different ELF bytes.
 func elfDebug(args []string) error {
-	if len(args) != 5 && len(args) != 6 {
+	if len(args) < 5 {
 		return fmt.Errorf("elfdebug requires ELF, layout, constants, objcopy, output")
 	}
 	var layout hostLayout
@@ -225,17 +227,12 @@ func elfDebug(args []string) error {
 	if err != nil {
 		return err
 	}
-	if (layout.PC != nil) != (len(args) == 6) {
-		return fmt.Errorf("inconsistent DWARF patch inputs")
-	}
-	if len(args) == 6 {
-		refs, err := os.ReadFile(args[5])
-		if err != nil {
-			return err
+	if layout.PC == nil {
+		if len(args) != 5 || layout.Sharded {
+			return fmt.Errorf("unexpected DWARF patches")
 		}
-		if err = applyDebugRefs(info, refs); err != nil {
-			return err
-		}
+	} else if err := fillDebugRefs(info, args[5:], layout.Sharded); err != nil {
+		return err
 	}
 	if err = applyConstants(info, patch); err != nil {
 		return err

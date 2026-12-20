@@ -99,7 +99,7 @@ func link(args []string) error {
 		return err
 	}
 	deferred := len(relocFiles) > 0
-	if len(sectionFiles) != 0 && (len(sectionFiles) != 3 || !deferred || !*templateSlots) {
+	if len(sectionFiles) != 0 && ((len(sectionFiles) != 3 && len(sectionFiles) != len(debugTargets)+2) || !deferred || !*templateSlots) {
 		return fmt.Errorf("section plans require local relocations")
 	}
 	shards := relocShards
@@ -272,7 +272,11 @@ func link(args []string) error {
 			}
 		}
 		if len(sectionFiles) > 0 {
-			goargs = append(goargs, "-rulesgo-debug-refs="+sectionFiles[0], "-rulesgo-pc-plan="+sectionFiles[1], "-rulesgo-pc-sites="+sectionFiles[2])
+			n := len(sectionFiles) - 2
+			for _, path := range sectionFiles[:n] {
+				goargs = append(goargs, "-rulesgo-debug-refs="+path)
+			}
+			goargs = append(goargs, "-rulesgo-pc-plan="+sectionFiles[n], "-rulesgo-pc-sites="+sectionFiles[n+1])
 		}
 		for _, path := range relocFiles {
 			goargs = append(goargs, "-rulesgo-relocs="+path)
@@ -377,7 +381,9 @@ func link(args []string) error {
 	}
 	if *prelink != "" {
 		version := 1
-		if len(sectionFiles) > 0 {
+		if len(sectionFiles) > 3 {
+			version = 7
+		} else if len(sectionFiles) > 0 {
 			version = 6
 		} else if deferred && *templateSlots {
 			version = 5

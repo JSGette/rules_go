@@ -141,7 +141,8 @@ def emit_link(
         not go.mode.pure and not go.mode.strip and not go.static_link and
         not any([opt.startswith("-compressdwarf") or opt.startswith("--compressdwarf") or opt in ["-w", "-s"] for opt in gc_linkopts])
     )
-    section_tables = "go_link_elf_sections" in go._ctx.features and "go_link_elf_sections" not in go._ctx.disabled_features
+    debug_shards = "go_link_elf_shards" in go._ctx.features and "go_link_elf_shards" not in go._ctx.disabled_features
+    section_tables = debug_shards or ("go_link_elf_sections" in go._ctx.features and "go_link_elf_sections" not in go._ctx.disabled_features)
     local_relocs = section_tables or ("go_link_elf_slots" in go._ctx.features and "go_link_elf_slots" not in go._ctx.disabled_features)
     local_slots = local_relocs or ("go_link_elf_pad" in go._ctx.features and "go_link_elf_pad" not in go._ctx.disabled_features)
     elf_template = local_slots or ("go_link_elf" in go._ctx.features and "go_link_elf" not in go._ctx.disabled_features)
@@ -455,7 +456,8 @@ def emit_link(
         if local_slots:
             builder_args.add("-template_slots")
         if section_tables and local_relocs:
-            for suffix in [".debug.refs", ".pc.plan", ".pc.sites"]:
+            suffixes = _DEBUG_TARGET_SUFFIXES if debug_shards else [""]
+            for suffix in [".debug.refs" + target for target in suffixes] + [".pc.plan", ".pc.sites"]:
                 table = go.actions.declare_file(executable.basename + suffix, sibling = executable)
                 builder_args.add("-section_plan", table)
                 outputs.append(table)
@@ -833,6 +835,9 @@ def _template_text(go, exe, linker, src, plan, exec_group, template_dwarf):
     )
     return mapped, shape, layout, fill, dwarf_patch
 
+# In sectionTag order in the SDK overlay. Only references from .debug_info.
+_DEBUG_TARGET_SUFFIXES = [".info", ".abbrev", ".line", ".rnglists", ".loclists", ".addr"]
+
 def _elf_template(go, exe, instructions, constants, host_args, exec_group, patches, table_plans):
     """Keep both changing payloads out of the system linker action."""
 
@@ -847,16 +852,18 @@ def _elf_template(go, exe, instructions, constants, host_args, exec_group, patch
     host_outputs = [binary, layout]
     refs = []
     if table_plans:
-        debug_plan, pc_plan, sites = table_plans
-        bases = output(".debug.bases")
-        host_outputs.append(bases)
-        host_args.add("-debug_bases", bases)
-        debug_patch = output(".debug.reloc")
+        pc_plan, sites = table_plans[-2:]
         pc_patch = output(".pc.tables")
-        for mnemonic, command, inputs, result in [
-            ("GoPCTables", "pctables", [pc_plan], pc_patch),
-            ("GoDwarfRelocate", "dwarfrelocate", [debug_plan, bases], debug_patch),
-        ]:
+        actions = [("GoPCTables", "pctables", [pc_plan], pc_patch)]
+        suffixes = [""] if len(table_plans) == 3 else _DEBUG_TARGET_SUFFIXES
+        for suffix, plan in zip(suffixes, table_plans[:-2]):
+            bases = output(".debug.bases" + suffix)
+            host_outputs.append(bases)
+            host_args.add("-debug_bases", bases)
+            patch = output(".debug.reloc" + suffix)
+            refs.append(patch)
+            actions.append(("GoDwarfRelocate", "dwarfrelocate", [plan, bases], patch))
+        for mnemonic, command, inputs, result in actions:
             go.actions.run(
                 inputs = inputs,
                 outputs = [result],
@@ -867,7 +874,6 @@ def _elf_template(go, exe, instructions, constants, host_args, exec_group, patch
                 exec_group = exec_group,
             )
         patches = patches + [sites, pc_patch]
-        refs = [debug_patch]
     objcopy = go.cgo_tools.cc_toolchain.objcopy_executable
     go.actions.run(
         inputs = depset([binary, layout, constants] + refs, transitive = [go.cc_toolchain_files]),
