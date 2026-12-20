@@ -6,5 +6,6 @@ exports_files([
     "prune.go.in",
     "compact.go.in",
     "template.go.in",
+    "dwarfconst.go.in",
     "cpu_linux.go.in",
 ])

@@ -29,6 +29,8 @@ type textLayout struct {
 	Shape      string
 	Candidates int
 	Live       []placement
+	Dwarf      bool           `json:",omitempty"`
+	Constants  []constantSite `json:",omitempty"`
 }
 
 // Only leave holes outside known relocation fields. Preserve the opcode
@@ -57,13 +59,13 @@ func instructionSpans(r *goobj.Reader, t textRange, spans []textRange) []textRan
 	return spans
 }
 
-func makeTemplate(src, dst, plan, mapped string) error {
+func makeTemplate(src, dst, plan, mapped, key string) error {
 	data, _, err := readText(src, true)
 	if err != nil {
 		return err
 	}
 	f := &archiveMapping{Shape: dst}
-	if err = remap(plan, mapped, "", map[string]*archiveMapping{src: f}); err != nil {
+	if err = remap(plan, mapped, "", map[string]*archiveMapping{key: f}); err != nil {
 		return err
 	}
 	if !f.Active {
@@ -93,6 +95,10 @@ func (l *Loader) WriteTemplate(text []Sym) {
 		members[r.loadOffset] = r
 	}
 	layout := textLayout{Shape: fmt.Sprintf("%x", sha256.Sum256(data)), Candidates: len(spans)}
+	if *templateDwarf {
+		layout.Dwarf = true
+		layout.Constants = l.constantSites(members)
+	}
 	pending := map[Sym]bool{}
 	for i, t := range spans {
 		r := members[t.Member]

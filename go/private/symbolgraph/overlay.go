@@ -24,6 +24,7 @@ func main() {
 	paths[filepath.Join(internal, "loader/rulesgo_cpu_linux.go")] = filepath.Join(filepath.Dir(graph), "cpu_linux.go.in")
 	paths[filepath.Join(internal, "loader/rulesgo_compact.go")] = filepath.Join(filepath.Dir(graph), "compact.go.in")
 	paths[filepath.Join(internal, "loader/rulesgo_template.go")] = filepath.Join(filepath.Dir(graph), "template.go.in")
+	paths[filepath.Join(internal, "loader/rulesgo_dwarfconst.go")] = filepath.Join(filepath.Dir(graph), "dwarfconst.go.in")
 	paths[filepath.Join(internal, "loader/rulesgo_prune.go")] = filepath.Join(filepath.Dir(graph), "prune.go.in")
 	paths[filepath.Join(internal, "loader/rulesgo_load.go")] = filepath.Join(filepath.Dir(graph), "load.go.in")
 	paths[filepath.Join(internal, "ld/rulesgo_slots.go")] = filepath.Join(filepath.Dir(graph), "slots.go.in")

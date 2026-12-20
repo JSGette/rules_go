@@ -366,3 +366,27 @@ func TestApplyInstructions(t *testing.T) {
 		}
 	}
 }
+
+func TestApplyConstants(t *testing.T) {
+	// Record abbreviation, name, relocated type and two-byte signed LEB128.
+	record := []byte{11, 'x', 0, 1, 2, 3, 4, 0x80, 0}
+	valid := []byte(`[{"Name":"x","Offset":7,"Value":"iSc="}]`)
+	text := append([]byte(nil), record...)
+	if err := applyConstants(text, valid); err != nil || !reflect.DeepEqual(text, []byte{11, 'x', 0, 1, 2, 3, 4, 0x89, 0x27}) {
+		t.Fatalf("%x: %v", text, err)
+	}
+	if err := applyConstants(text, valid); err == nil {
+		t.Error("accepted nonzero hole")
+	}
+	for _, bad := range []string{
+		"null", `[{"Name":"y","Offset":7,"Value":"iSc="}]`,
+		`[{"Name":"x","Offset":8,"Value":"iSc="}]`,
+		`[{"Name":"x","Offset":7,"Value":"AA=="}]`,
+		`[{"Name":"x","Offset":7,"Value":"AAA="}]`,
+		`[{"Name":"x","Offset":7,"Value":"gAA="},{"Name":"x","Offset":7,"Value":"gAA="}]`,
+	} {
+		if err := applyConstants(append([]byte(nil), record...), []byte(bad)); err == nil {
+			t.Errorf("accepted %s", bad)
+		}
+	}
+}

@@ -1,0 +1,211 @@
+// Compiled into cmd/link/internal/loader by the Go 1.26.10 overlay.
+package loader
+
+import (
+	"bytes"
+	"cmd/internal/archive"
+	"cmd/internal/dwarf"
+	"cmd/internal/goobj"
+	"cmd/internal/objabi"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"sort"
+	"strings"
+)
+
+var templateDwarf = flag.Bool("rulesgo-template-dwarf", false, "map deferred DWARF integer constants")
+
+type constantID struct {
+	Member int64
+	Local  uint32
+	Delta  int
+	Name   string
+	Width  int
+}
+type constantValue struct {
+	constantID
+	Value []byte
+}
+type constantSite struct {
+	constantID
+	Offset int64
+}
+type constantPatch struct {
+	Name   string
+	Offset int64
+	Value  []byte
+}
+
+func init() {
+	var err error
+	switch {
+	case len(os.Args) == 5 && os.Args[1] == "-rulesgo-split-dwarf":
+		err = splitConstants(os.Args[2], os.Args[3], os.Args[4])
+	case len(os.Args) == 5 && os.Args[1] == "-rulesgo-fill-dwarf":
+		err = placeConstants(os.Args[2], os.Args[3], os.Args[4])
+	default:
+		return
+	}
+	if err != nil {
+		log.Fatal(err)
+	}
+	os.Exit(0)
+}
+
+// Match cmd/internal/dwarf.PutIntConst. Each type reference must be the
+// next four-byte DWARF section relocation. Leave an unfamiliar symbol
+// completely intact. In particular never edit a content-addressed symbol.
+func constantIDs(r *goobj.Reader, member int64, i uint32) []constantID {
+	s := r.Sym(i)
+	if objabi.SymKind(s.Type()) != objabi.SDWARFCONST || !strings.HasPrefix(s.Name(r), dwarf.ConstInfoPrefix) || s.Dupok() {
+		return nil
+	}
+	b := r.Data(i)
+	var ids []constantID
+	pos := 0
+	for _, rel := range r.Relocs(i) {
+		off := int(rel.Off())
+		if objabi.RelocType(rel.Type()) != objabi.R_DWARFSECREF || rel.Siz() != 4 || off < pos+3 || off+4 >= len(b) || b[pos] != dwarf.DW_ABRV_INT_CONSTANT || b[off-1] != 0 || bytes.IndexByte(b[pos+1:off-1], 0) >= 0 {
+			return nil
+		}
+		name := string(b[pos+1 : off-1])
+		start := off + 4
+		pos = start
+		for pos < len(b) && b[pos]&0x80 != 0 {
+			pos++
+		}
+		if pos == len(b) || pos-start >= 10 {
+			return nil
+		}
+		pos++
+		ids = append(ids, constantID{member, i, start, name, pos - start})
+	}
+	if pos != len(b) {
+		return nil
+	}
+	return ids
+}
+
+func visitConstants(r *goobj.Reader, member int64, visit func(constantID)) {
+	end := r.NSym() + r.NHashed64def() + r.NHasheddef()
+	for j := 0; j < end+r.NNonpkgdef(); j++ {
+		if j >= r.NSym() && j < end {
+			continue
+		}
+		for _, id := range constantIDs(r, member, uint32(j)) {
+			visit(id)
+		}
+	}
+}
+
+func writeConstants(path string, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, b, 0666)
+}
+
+// Preserve signed LEB128 length by replacing each value with padded zero.
+// Width changes remain visible to the SDK, including 8191 -> 8192.
+func splitConstants(src, normalized, values string) error {
+	f, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	ar, err := archive.Parse(f, false)
+	if err != nil {
+		return err
+	}
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	records := []constantValue{}
+	for _, e := range ar.Entries {
+		if e.Type != archive.EntryGoObj {
+			continue
+		}
+		r := goobj.NewReaderFromBytes(data[e.Obj.Offset:e.Obj.Offset+e.Obj.Size], false)
+		if r == nil {
+			return fmt.Errorf("invalid Go object in %s", src)
+		}
+		visitConstants(r, e.Obj.Offset, func(id constantID) {
+			v := r.Data(id.Local)[id.Delta : id.Delta+id.Width]
+			records = append(records, constantValue{id, bytes.Clone(v)})
+			for j := range v {
+				v[j] &= 0x80
+			}
+		})
+	}
+	if err = writeConstants(values, records); err != nil {
+		return err
+	}
+	return os.WriteFile(normalized, data, 0666)
+}
+
+func (l *Loader) constantSites(members map[int64]*oReader) []constantSite {
+	var sites []constantSite
+	for member, r := range members {
+		visitConstants(r.Reader, member, func(id constantID) {
+			s := r.syms[id.Local]
+			if s == 0 || l.objSyms[s] != (objSym{r.objidx, id.Local}) {
+				log.Fatal("ambiguous DWARF constant symbol")
+			}
+			sect := l.SymSect(s)
+			if sect == nil || sect.Name != ".debug_info" || int64(id.Delta+id.Width) > l.SymSize(s) {
+				log.Fatalf("missing DWARF constants for %s", id.Name)
+			}
+			off := l.SymValue(s) - int64(sect.Vaddr) + int64(id.Delta)
+			sites = append(sites, constantSite{id, off})
+		})
+	}
+	sort.Slice(sites, func(i, j int) bool { return sites[i].Offset < sites[j].Offset })
+	return sites
+}
+
+// Join values and layout without reading either the original archive or go.o.
+func placeConstants(values, layout, output string) error {
+	b, err := os.ReadFile(values)
+	if err != nil {
+		return err
+	}
+	var records []constantValue
+	if err = json.Unmarshal(b, &records); err != nil {
+		return err
+	}
+	b, err = os.ReadFile(layout)
+	if err != nil {
+		return err
+	}
+	var doc textLayout
+	if err = json.Unmarshal(b, &doc); err != nil {
+		return err
+	}
+	if !doc.Dwarf || len(records) != len(doc.Constants) {
+		return fmt.Errorf("incompatible DWARF layout")
+	}
+	byID := map[constantID][]byte{}
+	for _, r := range records {
+		if r.Width < 1 || r.Width > 10 || len(r.Value) != r.Width || byID[r.constantID] != nil {
+			return fmt.Errorf("invalid DWARF value")
+		}
+		byID[r.constantID] = r.Value
+	}
+	patches := []constantPatch{}
+	var next int64
+	for _, s := range doc.Constants {
+		v := byID[s.constantID]
+		if v == nil || s.Offset < next {
+			return fmt.Errorf("stale DWARF layout for %s", s.Name)
+		}
+		delete(byID, s.constantID)
+		next = s.Offset + int64(s.Width)
+		patches = append(patches, constantPatch{s.Name, s.Offset, v})
+	}
+	return writeConstants(output, patches)
+}

@@ -141,7 +141,11 @@ def emit_link(
         not go.mode.pure and not go.mode.strip and not go.static_link and
         not any([opt.startswith("-compressdwarf") or opt.startswith("--compressdwarf") or opt in ["-w", "-s"] for opt in gc_linkopts])
     )
-    template = "go_link_template" in go._ctx.features and "go_link_template" not in go._ctx.disabled_features and len(test_archives) == 1
+    template_dwarf = (
+        "go_link_template_dwarf" in go._ctx.features and "go_link_template_dwarf" not in go._ctx.disabled_features and
+        not go.mode.strip and not any([opt in ["-w", "-s"] for opt in gc_linkopts])
+    )
+    template = (template_dwarf or ("go_link_template" in go._ctx.features and "go_link_template" not in go._ctx.disabled_features)) and len(test_archives) == 1
     relocs = "go_link_relocs" in go._ctx.features and "go_link_relocs" not in go._ctx.disabled_features
     external_plan = (
         (template or relocs) and
@@ -391,6 +395,7 @@ def emit_link(
     inputs = depset(transitive = [link_inputs, buildinfo_link_inputs])
     patches = []
     fill = None
+    dwarf_patch = None
     outputs = [prelink] if prelink else [link_output] + sections
     unused_inputs_list = None
     link_args = [builder_args]
@@ -505,7 +510,9 @@ def emit_link(
             )
             link_inputs = others
         if template:
-            plan, shape, layout, fill = _template_text(go, executable, graph_linker, test_archives[0].file, plan, exec_group)
+            plan, shape, layout, fill, dwarf_patch = _template_text(go, executable, graph_linker, test_archives[0].file, plan, exec_group, template_dwarf)
+            if dwarf_patch:
+                builder_args.add("-template_dwarf")
             extra_inputs = [plan, skipped, graph_linker, shape]
             outputs.append(layout)
             builder_args.add("-template_archive", shape)
@@ -561,6 +568,9 @@ def emit_link(
         if fill:
             host_args.add("-template_patch", fill)
             patches.append(fill)
+        if dwarf_patch:
+            host_args.add("-dwarf_patch", dwarf_patch)
+            patches.append(dwarf_patch)
         go.actions.run(
             inputs = depset(
                 direct = [prelink] + patches + [
@@ -743,7 +753,7 @@ def _prune_text(go, exe, linker, sources, plan, skipped, others, compact_main, c
     )
     return final_plan, projects, final_skip
 
-def _template_text(go, exe, linker, src, plan, exec_group):
+def _template_text(go, exe, linker, src, plan, exec_group, template_dwarf):
     """Replace the package under test by a template, then pack its live bytes."""
 
     def output(suffix):
@@ -753,12 +763,40 @@ def _template_text(go, exe, linker, src, plan, exec_group):
     mapped = output(".template.importcfg")
     layout = output(".layout.json")
     fill = output(".instructions")
+    dwarf_patch = None
+    original = []
+    if template_dwarf:
+        # Keep the raw archive out of both the SDK and the instruction
+        # action. Its original path is solely a key in the import plan.
+        original = [src.path]
+        normalized = output(".normalized.a")
+        values = output(".dwarf.values")
+        dwarf_patch = output(".dwarf.patch")
+        go.actions.run(
+            inputs = [src],
+            outputs = [normalized, values],
+            mnemonic = "GoDwarfSplit",
+            executable = linker,
+            arguments = ["-rulesgo-split-dwarf", src.path, normalized.path, values.path],
+            toolchain = GO_TOOLCHAIN_LABEL,
+            exec_group = exec_group,
+        )
+        go.actions.run(
+            inputs = [values, layout],
+            outputs = [dwarf_patch],
+            mnemonic = "GoDwarfFill",
+            executable = linker,
+            arguments = ["-rulesgo-fill-dwarf", values.path, layout.path, dwarf_patch.path],
+            toolchain = GO_TOOLCHAIN_LABEL,
+            exec_group = exec_group,
+        )
+        src = normalized
     go.actions.run(
         inputs = [src, plan],
         outputs = [shape, mapped],
         mnemonic = "GoLinkTemplate",
         executable = linker,
-        arguments = ["-rulesgo-make-template", src.path, shape.path, plan.path, mapped.path],
+        arguments = ["-rulesgo-make-template", src.path, shape.path, plan.path, mapped.path] + original,
         toolchain = GO_TOOLCHAIN_LABEL,
         exec_group = exec_group,
     )
@@ -771,4 +809,4 @@ def _template_text(go, exe, linker, src, plan, exec_group):
         toolchain = GO_TOOLCHAIN_LABEL,
         exec_group = exec_group,
     )
-    return mapped, shape, layout, fill
+    return mapped, shape, layout, fill, dwarf_patch

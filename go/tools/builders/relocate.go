@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"debug/elf"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"os"
 )
@@ -81,7 +82,7 @@ func applyRel32(text []byte, b []byte, index int, touched []byte) error {
 }
 
 // Never modify a Bazel input, even under the local execution strategy.
-func patchGoObject(input, output string, patches []string, fill string) error {
+func patchGoObject(input, output string, patches []string, fill, dwarfPatch string) error {
 	data, err := os.ReadFile(input)
 	if err != nil {
 		return err
@@ -103,6 +104,19 @@ func patchGoObject(input, output string, patches []string, fill string) error {
 		}
 		if err = applyInstructions(text, b); err != nil {
 			return err
+		}
+		if dwarfPatch != "" {
+			patch, err := os.ReadFile(dwarfPatch)
+			if err != nil {
+				return err
+			}
+			sec := f.Section(".debug_info")
+			if sec == nil || sec.Type != elf.SHT_PROGBITS || sec.Flags&elf.SHF_COMPRESSED != 0 || sec.Offset > uint64(len(data)) || sec.Size > uint64(len(data))-sec.Offset {
+				return fmt.Errorf("invalid Go object debug section")
+			}
+			if err = applyConstants(data[sec.Offset:sec.Offset+sec.Size], patch); err != nil {
+				return err
+			}
 		}
 		return os.WriteFile(output, data, 0600)
 	}
@@ -143,6 +157,44 @@ func applyInstructions(text, b []byte) error {
 		}
 		copy(text[off:next], b[:n])
 		b = b[n:]
+	}
+	return nil
+}
+
+// Validate the pinned DW_ABRV_INT_CONSTANT, name, four-byte type field
+// position and padded signed LEB128 hole before touching .debug_info.
+func applyConstants(info, patch []byte) error {
+	var entries []struct {
+		Name   string
+		Offset uint64
+		Value  []byte
+	}
+	if err := json.Unmarshal(patch, &entries); err != nil {
+		return err
+	}
+	if entries == nil {
+		return fmt.Errorf("missing DWARF patch list")
+	}
+	var next uint64
+	for _, p := range entries {
+		n := uint64(len(p.Value))
+		off := p.Offset
+		prefix := uint64(1 + len(p.Name) + 1 + 4)
+		if n == 0 || n > 10 || p.Name == "" || off < prefix || off-prefix < next || off > uint64(len(info)) || n > uint64(len(info))-off ||
+			info[off-prefix] != 11 || string(info[off-prefix+1:off-5]) != p.Name || info[off-5] != 0 {
+			return fmt.Errorf("invalid DWARF constant at %#x", off)
+		}
+		for i, v := range p.Value {
+			var expected byte
+			if i < len(p.Value)-1 {
+				expected = 0x80
+			}
+			if info[off+uint64(i)] != expected || v&0x80 != expected || (i == 9 && v != 0 && v != 0x7f) {
+				return fmt.Errorf("invalid DWARF signed LEB128 at %#x", off)
+			}
+		}
+		next = off + n
+		copy(info[off:next], p.Value)
 	}
 	return nil
 }
