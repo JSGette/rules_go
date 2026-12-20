@@ -81,6 +81,8 @@ func main() {
 		action = relocateText
 	case "pctables":
 		action = pcTables
+	case "checklinkflags":
+		action = checkLinkFlags
 	case "dwarfrelocate":
 		action = dwarfRelocate
 	case "elfdebug":

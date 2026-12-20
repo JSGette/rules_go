@@ -5,6 +5,7 @@ import (
 	"cmd/internal/objabi"
 	"cmd/link/internal/loader"
 	"encoding/binary"
+	"encoding/json"
 	"flag"
 	"os"
 )
@@ -12,6 +13,8 @@ import (
 // An empty flag leaves the original SDK generators and ELF records intact.
 var (
 	sectionRefs        []string
+	probeFile          = flag.String("rulesgo-link-probes", "", "deferred GCC flag checks")
+	debugSites         = flag.String("rulesgo-debug-sites", "", "write offsets for projected DWARF plans")
 	pcRecipe           = flag.String("rulesgo-pc-plan", "", "PC lookup inputs")
 	pcSites            = flag.String("rulesgo-pc-sites", "", "Go object PC placements")
 	funcSite, findSite [2]uint32 // distinct generators, joined by asmb
@@ -53,45 +56,108 @@ func init() {
 	})
 }
 
-type debugPlans [][]byte
+// These exact assumptions must be confirmed by GoCheckLinkFlags before
+// the host link can run. All other probes stay on the SDK path.
+var deferredProbes [][]string
 
-func newDebugPlans() debugPlans {
-	if len(sectionRefs) == 1 {
-		return debugPlans{[]byte("RDS1")}
+func deferLinkProbe(flags []string, name string) (bool, bool) {
+	switch name {
+	case "-Wl,--build-id=0x1234567890abcdef", "-Wl,--export-dynamic-symbol=main", "-Wl,--compress-debug-sections=zlib", "-no-pie":
+	default:
+		return false, false
 	}
-	if len(sectionRefs) != 6 {
-		Exitf("expected six DWARF destination plans")
+	deferredProbes = append(deferredProbes, append(flags, name))
+	b, err := json.Marshal(deferredProbes)
+	if err != nil {
+		Exitf("cannot encode probe flags: %v", err)
 	}
-	plans := make(debugPlans, len(sectionRefs))
-	for i := range plans {
-		plans[i] = append([]byte("RDS2"), byte(i+1))
+	saveSectionFile(*probeFile, b)
+	return true, true
+}
+
+type debugPlans struct {
+	values, sites [][]byte
+}
+
+func newDebugPlans() *debugPlans {
+	plans := &debugPlans{values: make([][]byte, len(sectionRefs))}
+	magic := "RDS2"
+	switch len(sectionRefs) {
+	case 1:
+		plans.values[0] = []byte("RDS1")
+		return plans
+	case 6:
+	case 9:
+		magic = "RDS3"
+		plans.sites = make([][]byte, len(sectionRefs))
+	default:
+		Exitf("invalid number of DWARF plans")
+	}
+	for i := range plans.values {
+		plans.values[i] = append([]byte(magic), byte(i+1))
 	}
 	return plans
 }
 
-func (plans debugPlans) save() {
-	for i, b := range plans {
+func (plans *debugPlans) save() {
+	for i, b := range plans.values {
 		saveSectionFile(sectionRefs[i], b)
+	}
+	if plans.sites != nil {
+		b := []byte("RSP1")
+		for _, sites := range plans.sites {
+			b = binary.LittleEndian.AppendUint32(b, uint32(len(sites)/4))
+			b = append(b, sites...)
+		}
+		saveSectionFile(*debugSites, b)
 	}
 }
 
-func (plans debugPlans) add(l *loader.Loader, s loader.Sym, r loader.Reloc, tag byte) {
+// Split only the three high-volume destinations. A reference belongs
+// to the prefix only if neither endpoint extends into the changing tail.
+func debugBucket(tag byte, off, add uint32) int {
+	const limit = 1280 << 10
+	if off < limit {
+		switch tag {
+		case 1:
+			if add < limit {
+				return 6
+			}
+		case 4:
+			if add < limit/8 {
+				return 7
+			}
+		case 5:
+			if add < limit*3/8 {
+				return 8
+			}
+		}
+	}
+	return int(tag) - 1
+}
+
+func (plans *debugPlans) add(l *loader.Loader, s loader.Sym, r loader.Reloc, tag byte) {
 	t := r.Sym()
 	off := l.SymValue(s) - int64(l.SymSect(s).Vaddr) + int64(r.Off())
 	add := l.SymValue(t) - int64(l.SymSect(t).Vaddr) + r.Add()
 	if off < 0 || off > 1<<32-4 || add < 0 || add > 1<<32-1 {
 		Exitf("unsupported DWARF reference at %d with addend %d", off, add)
 	}
-	i := 0
-	if len(plans) > 1 {
-		i = int(tag) - 1
+	i := int(tag) - 1
+	if len(plans.values) == 1 {
+		i = 0
 	}
-	b := binary.LittleEndian.AppendUint32(plans[i], uint32(off))
-	b = binary.LittleEndian.AppendUint32(b, uint32(add))
-	if len(plans) == 1 {
-		b = append(b, tag)
+	le := binary.LittleEndian
+	if plans.sites != nil {
+		i = debugBucket(tag, uint32(off), uint32(add))
+		plans.sites[i] = le.AppendUint32(plans.sites[i], uint32(off))
+	} else {
+		plans.values[i] = le.AppendUint32(plans.values[i], uint32(off))
 	}
-	plans[i] = b
+	plans.values[i] = le.AppendUint32(plans.values[i], uint32(add))
+	if len(plans.values) == 1 {
+		plans.values[i] = append(plans.values[i], tag)
+	}
 }
 
 func pcPlacement(l *loader.Loader, s loader.Sym, n int64) [2]uint32 {

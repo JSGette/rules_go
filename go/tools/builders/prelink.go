@@ -519,7 +519,7 @@ func hostlink(args []string) error {
 	deferred := *fill == "" && plan.Version == 2 && len(patches) == relocShards && plan.SDK == "go1.26.10"
 	valid := (plan.Version == 4) == (*dwarfPatch != "") && (ordinary || deferred || template)
 	if *elfLayout != "" {
-		valid = (plan.Version >= 4 && plan.Version <= 7) && plan.SDK == "go1.26.10" && plan.ContentBuildID && *dwarfPatch == "" && *fill == "" && len(patches) == 0
+		valid = (plan.Version >= 4 && plan.Version <= 8) && plan.SDK == "go1.26.10" && plan.ContentBuildID && *dwarfPatch == "" && *fill == "" && len(patches) == 0
 	}
 	wantBases := 0
 	switch plan.Version {
@@ -527,6 +527,8 @@ func hostlink(args []string) error {
 		wantBases = 1
 	case 7:
 		wantBases = len(debugTargets)
+	case 8:
+		wantBases = len(projectedTargets)
 	}
 	if len(debugBases) != wantBases || !valid || plan.NativeInsertIndex < 0 || plan.NativeInsertIndex > len(plan.Args) {
 		return fmt.Errorf("unsupported or invalid prelink recipe")
@@ -641,4 +643,52 @@ func prelinkHostResponse(command []string, dir string) ([]string, func(), error)
 		return nil, nil, closeErr
 	}
 	return []string{command[0], "@" + f.Name()}, cleanup, nil
+}
+
+// Validate the exact flags taken from the SDK's linkerFlagSupported.
+// Only expected successes are deferred. On any failure Bazel cannot
+// consume the resulting host recipe. Flags and toolchain are inputs.
+func checkLinkFlags(args []string) error {
+	if len(args) != 3 {
+		return fmt.Errorf("checklinkflags requires compiler, flags, output")
+	}
+	var probes [][]string
+	if err := readCgoJSON(args[1], &probes); err != nil {
+		return err
+	}
+	if len(probes) == 0 {
+		return fmt.Errorf("empty compiler probes")
+	}
+	dir, err := os.MkdirTemp(filepath.Dir(args[2]), ".probe-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	trivial := filepath.Join(dir, "trivial.c")
+	if err = os.WriteFile(trivial, []byte("int main() { return 0; }"), 0600); err != nil {
+		return err
+	}
+	for _, flags := range probes {
+		if len(flags) < 2 || flags[0] != "-m64" {
+			return fmt.Errorf("invalid amd64 probe")
+		}
+		if err := validatePrelinkCCArgs(flags); err != nil {
+			return err
+		}
+		name := flags[len(flags)-1]
+		switch name {
+		case "-Wl,--build-id=0x1234567890abcdef", "-Wl,--export-dynamic-symbol=main", "-Wl,--compress-debug-sections=zlib", "-no-pie":
+		default:
+			return fmt.Errorf("unexpected deferred flag %q", name)
+		}
+		flags = append(flags[:len(flags)-1], "-o", filepath.Join(dir, "a.out"), name, trivial)
+		argv := ccCommandArgs(args[0], abs("."), flags)
+		cmd := exec.Command(argv[0], argv[1:]...)
+		cmd.Env = append([]string{"LC_ALL=C"}, os.Environ()...)
+		log, err := cmd.CombinedOutput()
+		if err != nil || bytes.Contains(log, []byte("unrecognized")) || bytes.Contains(log, []byte("unknown")) {
+			return fmt.Errorf("go_link_elf_fast requires %s: %v %s", name, err, log)
+		}
+	}
+	return os.WriteFile(args[2], []byte("ok\n"), 0666)
 }

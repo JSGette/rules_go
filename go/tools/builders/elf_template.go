@@ -27,6 +27,7 @@ const localRelocShards = 2
 type hostLayout struct {
 	Text, Info hostExtent
 	PC         *hostExtent `json:",omitempty"`
+	Projected  bool        `json:",omitempty"`
 	Sharded    bool        `json:",omitempty"`
 	Relocated  bool        `json:",omitempty"`
 }
@@ -184,6 +185,7 @@ func recordHostLayout(path, object, mapPath, output string, deferred bool, bases
 		}
 		layout.PC = &pc
 		layout.Sharded = len(bases) > 1
+		layout.Projected = len(bases) == len(projectedTargets)
 		if err = saveDebugBases(bases, extents); err != nil {
 			return err
 		}
@@ -228,8 +230,12 @@ func elfDebug(args []string) error {
 		return err
 	}
 	if layout.PC == nil {
-		if len(args) != 5 || layout.Sharded {
+		if len(args) != 5 || layout.Sharded || layout.Projected {
 			return fmt.Errorf("unexpected DWARF patches")
+		}
+	} else if layout.Projected {
+		if err := fillProjected(info, args[5:]); err != nil {
+			return err
 		}
 	} else if err := fillDebugRefs(info, args[5:], layout.Sharded); err != nil {
 		return err

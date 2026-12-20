@@ -79,6 +79,10 @@ func main() {
 	// Only compact analysis objects omit import fingerprints. The
 	// normal executable link uses unmodified SDK validation.
 	patch("ld/lib.go",
+		"trivialPath := filepath.Join(*flagTmpdir, \"trivial.c\")", `if *probeFile!="" {
+            if supported,ok:=deferLinkProbe(flags,flag);ok{return supported}
+        }
+        trivialPath := filepath.Join(*flagTmpdir, "trivial.c")`,
 		"if libfp != srcfp {", "if loader.CompactReach() && srcfp.IsZero() { return }\n if libfp != srcfp {")
 	patch("ld/deadcode.go",
 		"d.wq.push(symIdx)", `if !buildcfg.Experiment.FieldTrack && !*flagDumpDep && d.ldr.MarkClosed(symIdx) { return }
@@ -91,7 +95,7 @@ func main() {
  if *pcRecipe!="" { findSite=pcPlacement(ldr,s,size); return }`)
 	patch("ld/elf.go",
 		"func elfrelocsect(ctxt *Link, out *OutBuf, sect *sym.Section, syms []loader.Sym) {", `func elfrelocsect(ctxt *Link, out *OutBuf, sect *sym.Section, syms []loader.Sym) {
- var refs debugPlans
+ var refs *debugPlans
  if len(sectionRefs)>0 && sect.Name==".debug_info" {
     refs=newDebugPlans()
     defer refs.save()

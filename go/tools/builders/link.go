@@ -52,6 +52,8 @@ func link(args []string) error {
 	dwarfFused := flags.Bool("dwarf_fused", false, "Compress DWARF sections inside GoLink.")
 	flags.Var(&relocFiles, "reloc_plan", "Deferred rel32 plan in shard order.")
 	flags.Var(&dwarfFiles, "dwarf_section", "Uncompressed debug section output, in dwarfNames order.")
+	debugSites := flags.String("debug_sites", "", "DWARF site file")
+	linkProbes := flags.String("link_probes", "", "deferred GCC checks")
 	var sectionFiles multiFlag
 	flags.Var(&sectionFiles, "section_plan", "DWARF references, PC plan and PC placements in order.")
 	templateSlots := flags.Bool("template_slots", false, "Reserve space within the test archive.")
@@ -99,7 +101,11 @@ func link(args []string) error {
 		return err
 	}
 	deferred := len(relocFiles) > 0
-	if len(sectionFiles) != 0 && ((len(sectionFiles) != 3 && len(sectionFiles) != len(debugTargets)+2) || !deferred || !*templateSlots) {
+	fast := len(sectionFiles) == len(projectedTargets)+2
+	if fast != (*debugSites != "") || fast != (*linkProbes != "") {
+		return fmt.Errorf("inconsistent projected DWARF flags")
+	}
+	if len(sectionFiles) != 0 && ((!fast && len(sectionFiles) != 3 && len(sectionFiles) != len(debugTargets)+2) || !deferred || !*templateSlots) {
 		return fmt.Errorf("section plans require local relocations")
 	}
 	shards := relocShards
@@ -120,7 +126,7 @@ func link(args []string) error {
 	if *graphLinker != "" {
 		for _, arg := range toolArgs {
 			switch strings.SplitN(strings.TrimLeft(arg, "-"), "=", 2)[0] {
-			case "rulesgo-debug-refs", "rulesgo-pc-plan", "rulesgo-pc-sites", "rulesgo-local-slots", "rulesgo-relocs", "rulesgo-template", "rulesgo-layout", "rulesgo-template-dwarf":
+			case "rulesgo-link-probes", "rulesgo-debug-sites", "rulesgo-debug-refs", "rulesgo-pc-plan", "rulesgo-pc-sites", "rulesgo-local-slots", "rulesgo-relocs", "rulesgo-template", "rulesgo-layout", "rulesgo-template-dwarf":
 				return fmt.Errorf("reserved relocation flag %q", arg)
 			}
 		}
@@ -271,6 +277,9 @@ func link(args []string) error {
 				goargs = append(goargs, "-rulesgo-template-dwarf")
 			}
 		}
+		if fast {
+			goargs = append(goargs, "-rulesgo-debug-sites="+*debugSites, "-rulesgo-link-probes="+*linkProbes)
+		}
 		if len(sectionFiles) > 0 {
 			n := len(sectionFiles) - 2
 			for _, path := range sectionFiles[:n] {
@@ -381,7 +390,9 @@ func link(args []string) error {
 	}
 	if *prelink != "" {
 		version := 1
-		if len(sectionFiles) > 3 {
+		if fast {
+			version = 8
+		} else if len(sectionFiles) > 3 {
 			version = 7
 		} else if len(sectionFiles) > 0 {
 			version = 6

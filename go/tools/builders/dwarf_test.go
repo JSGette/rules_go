@@ -410,3 +410,104 @@ func TestDebugDestinations(t *testing.T) {
 		t.Fatal("accepted overlap with zero write")
 	}
 }
+
+func TestProjectedDWARF(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, b []byte) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	le := binary.LittleEndian
+	extents := map[string]hostExtent{}
+	var bases []string
+	for i, name := range debugTargets {
+		extents[name] = hostExtent{uint64(i * 100), 100}
+	}
+	for i := range projectedTargets {
+		bases = append(bases, filepath.Join(dir, string(rune('a'+i))))
+	}
+	if err := saveDebugBases(bases, extents); err != nil {
+		t.Fatal(err)
+	}
+	sites := []byte("RSP1")
+	paths := []string{""}
+	for i, j := range projectedTargets {
+		base, err := os.ReadFile(bases[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		tag := byte(i + 1)
+		if !bytes.Equal(base, le.AppendUint32(append([]byte("RDB3"), tag), uint32(j*100))) {
+			t.Fatalf("bad base %x", base)
+		}
+		plan := append([]byte("RDS3"), tag)
+		// The first and last partitions write interleaved, unaligned words.
+		switch i {
+		case 0:
+			sites = le.AppendUint32(sites, 2)
+			sites = le.AppendUint32(sites, 1)
+			sites = le.AppendUint32(sites, 11)
+			plan = le.AppendUint32(plan, 0)
+			plan = le.AppendUint32(plan, 17)
+		case 8:
+			sites = le.AppendUint32(sites, 1)
+			sites = le.AppendUint32(sites, 6)
+			plan = le.AppendUint32(plan, 23)
+		default:
+			sites = le.AppendUint32(sites, 0)
+		}
+		patch, err := resolveDebugRefs(plan, base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, write("patch"+string(rune('a'+i)), patch))
+		if _, err := resolveDebugRefs(append(plan, 0), base); err == nil {
+			t.Fatal("truncated plan accepted")
+		}
+		if _, err := resolveDebugRefs(le.AppendUint32(plan, ^uint32(0)), base); (err != nil) != (j > 0) {
+			t.Fatal("incorrect overflow check")
+		}
+		base[4]++
+		if _, err := resolveDebugRefs(plan, base); err == nil {
+			t.Fatal("accepted mismatched tag")
+		}
+	}
+	paths[0] = write("sites", sites)
+	info := make([]byte, 16)
+	if err := fillProjected(info, paths); err != nil || le.Uint32(info[6:]) != 423 || le.Uint32(info[11:]) != 17 {
+		t.Fatalf("filled %x: %v", info, err)
+	}
+	if fillProjected(info, paths[:9]) == nil {
+		t.Fatal("accepted missing partition")
+	}
+	if fillProjected(make([]byte, 14), paths) == nil {
+		t.Fatal("accepted out of range write")
+	}
+	for _, bad := range [][]byte{sites[:3], sites[:len(sites)-1], append(bytes.Clone(sites), 0)} {
+		paths[0] = write("sites", bad)
+		if fillProjected(make([]byte, 16), paths) == nil {
+			t.Fatal("accepted damaged sites")
+		}
+	}
+	// Move the last value without rebuilding its patch.
+	le.PutUint32(sites[len(sites)-4:], 5)
+	paths[0] = write("sites", sites)
+	info = make([]byte, 16)
+	if err := fillProjected(info, paths); err != nil || le.Uint32(info[5:]) != 423 {
+		t.Fatalf("moved site: %x %v", info, err)
+	}
+	le.PutUint32(sites[len(sites)-4:], 4)
+	paths[0] = write("sites", sites)
+	if fillProjected(make([]byte, 16), paths) == nil {
+		t.Fatal("accepted overlap with zero write")
+	}
+	le.PutUint32(sites[4:], ^uint32(0))
+	paths[0] = write("sites", sites)
+	if fillProjected(make([]byte, 16), paths) == nil {
+		t.Fatal("accepted excessive site count")
+	}
+}

@@ -16,13 +16,24 @@ var debugTargets = [...]string{".debug_info", ".debug_abbrev", ".debug_line", ".
 
 func saveDebugBases(paths []string, extents map[string]hostExtent) error {
 	b := []byte("RDB1")
-	for i, name := range debugTargets {
+	names := debugTargets[:]
+	magic := "RDB2"
+	if len(paths) == len(projectedTargets) {
+		names = make([]string, len(paths))
+		for i, j := range projectedTargets {
+			names[i] = debugTargets[j]
+		}
+		magic = "RDB3"
+	} else if len(paths) != 1 && len(paths) != len(names) {
+		return fmt.Errorf("invalid DWARF base count")
+	}
+	for i, name := range names {
 		extent := extents[name]
 		if extent.Size == 0 || extent.Start > 1<<32-1 {
 			return fmt.Errorf("missing or invalid host placement for %s", name)
 		}
 		if len(paths) > 1 {
-			b = append([]byte("RDB2"), byte(i+1))
+			b = append([]byte(magic), byte(i+1))
 		}
 		b = binary.LittleEndian.AppendUint32(b, uint32(extent.Start))
 		if len(paths) > 1 {
@@ -41,6 +52,9 @@ func saveDebugBases(paths []string, extents map[string]hostExtent) error {
 // destination's plan, base and patch, including for empty destinations.
 // Both use pairs of uint32 (site, addend) -> (site, section offset).
 func resolveDebugRefs(plan, bases []byte) ([]byte, error) {
+	if len(plan) >= 4 && string(plan[:4]) == "RDS3" {
+		return resolveProjected(plan, bases)
+	}
 	header, stride := 4, 9
 	var target byte
 	switch {
@@ -119,9 +133,18 @@ func applyDebugRecords(info, b, touched []byte) error {
 	if len(b)%8 != 0 {
 		return fmt.Errorf("truncated DWARF relocation patch")
 	}
+	if len(b) == 0 {
+		return nil
+	}
+	return writeDebugRecords(info, b, b[4:], 8, touched)
+}
+
+// Legacy records interleave sites and values. Projected records use
+// two dense streams joined by ordinal.
+func writeDebugRecords(info, sites, values []byte, stride int, touched []byte) error {
 	var next uint64
-	for ; len(b) > 0; b = b[8:] {
-		at := uint64(binary.LittleEndian.Uint32(b))
+	for i := 0; i < len(sites); i += stride {
+		at := uint64(binary.LittleEndian.Uint32(sites[i:]))
 		if at < next || at+4 > uint64(len(info)) || binary.LittleEndian.Uint32(info[at:]) != 0 {
 			return fmt.Errorf("invalid DWARF relocation site %#x", at)
 		}
@@ -136,7 +159,7 @@ func applyDebugRecords(info, b, touched []byte) error {
 				touched[pos/8] |= bit
 			}
 		}
-		copy(info[at:next], b[4:8])
+		copy(info[at:next], values[i:i+4])
 	}
 	return nil
 }
@@ -266,4 +289,61 @@ func fillPC(data []byte, f *elf.File, pc hostExtent, paths []string) error {
 		return err
 	}
 	return applyPC(target, sites, patch)
+}
+
+// Indices into debugTargets. The final three are prefix partitions.
+var projectedTargets = [...]int{0, 1, 2, 3, 4, 5, 0, 3, 4}
+
+// RDS3 carries one uint32 addend per record. Write sites are intentionally
+// absent from the action key. Site order is preserved within each partition.
+func resolveProjected(plan, base []byte) ([]byte, error) {
+	if len(plan) < 5 || string(plan[:4]) != "RDS3" || (len(plan)-5)%4 != 0 || len(base) != 9 || string(base[:4]) != "RDB3" || plan[4] != base[4] || plan[4] == 0 || int(plan[4]) > len(projectedTargets) {
+		return nil, fmt.Errorf("invalid projected DWARF inputs")
+	}
+	le := binary.LittleEndian
+	offset := le.Uint32(base[5:])
+	out := make([]byte, len(plan))
+	copy(out, "RDP3")
+	out[4] = plan[4]
+	for i := 5; i < len(plan); i += 4 {
+		v := le.Uint32(plan[i:]) + offset
+		if v < offset {
+			return nil, fmt.Errorf("projected DWARF overflow")
+		}
+		le.PutUint32(out[i:], v)
+	}
+	return out, nil
+}
+
+func fillProjected(info []byte, paths []string) error {
+	if len(paths) != 1+len(projectedTargets) {
+		return fmt.Errorf("incomplete projected DWARF patches")
+	}
+	sites, err := os.ReadFile(paths[0])
+	if err != nil {
+		return err
+	}
+	if len(sites) < 4 || string(sites[:4]) != "RSP1" {
+		return fmt.Errorf("invalid DWARF sites")
+	}
+	sites = sites[4:]
+	touched := make([]byte, (len(info)+7)/8)
+	for i, path := range paths[1:] {
+		patch, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if len(sites) < 4 || len(patch) < 5 || string(patch[:4]) != "RDP3" || patch[4] != byte(i+1) || uint64(len(patch)-5) != 4*uint64(binary.LittleEndian.Uint32(sites)) || len(patch)-5 > len(sites)-4 {
+			return fmt.Errorf("invalid DWARF partition %d", i)
+		}
+		n := len(patch) - 5
+		if err := writeDebugRecords(info, sites[4:4+n], patch[5:], 4, touched); err != nil {
+			return err
+		}
+		sites = sites[4+n:]
+	}
+	if len(sites) != 0 {
+		return fmt.Errorf("excess DWARF sites")
+	}
+	return nil
 }

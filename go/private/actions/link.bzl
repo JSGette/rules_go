@@ -141,7 +141,8 @@ def emit_link(
         not go.mode.pure and not go.mode.strip and not go.static_link and
         not any([opt.startswith("-compressdwarf") or opt.startswith("--compressdwarf") or opt in ["-w", "-s"] for opt in gc_linkopts])
     )
-    debug_shards = "go_link_elf_shards" in go._ctx.features and "go_link_elf_shards" not in go._ctx.disabled_features
+    fast = "go_link_elf_fast" in go._ctx.features and "go_link_elf_fast" not in go._ctx.disabled_features
+    debug_shards = fast or ("go_link_elf_shards" in go._ctx.features and "go_link_elf_shards" not in go._ctx.disabled_features)
     section_tables = debug_shards or ("go_link_elf_sections" in go._ctx.features and "go_link_elf_sections" not in go._ctx.disabled_features)
     local_relocs = section_tables or ("go_link_elf_slots" in go._ctx.features and "go_link_elf_slots" not in go._ctx.disabled_features)
     local_slots = local_relocs or ("go_link_elf_pad" in go._ctx.features and "go_link_elf_pad" not in go._ctx.disabled_features)
@@ -401,6 +402,8 @@ def emit_link(
         buildinfo_link_inputs = depset([buildinfo_module_metadata], transitive = [buildinfo_link_inputs])
     inputs = depset(transitive = [link_inputs, buildinfo_link_inputs])
     table_plans = []
+    debug_sites = None
+    verified = []
     patches = []
     fill = None
     dwarf_patch = None
@@ -457,6 +460,25 @@ def emit_link(
             builder_args.add("-template_slots")
         if section_tables and local_relocs:
             suffixes = _DEBUG_TARGET_SUFFIXES if debug_shards else [""]
+            if fast:
+                suffixes = _FAST_SUFFIXES
+                debug_sites = go.actions.declare_file(executable.basename + ".debug.sites", sibling = executable)
+                probes = go.actions.declare_file(executable.basename + ".link.probes", sibling = executable)
+                checked = go.actions.declare_file(executable.basename + ".link.checked", sibling = executable)
+                builder_args.add("-debug_sites", debug_sites)
+                builder_args.add("-link_probes", probes)
+                outputs.extend([debug_sites, probes])
+                go.actions.run(
+                    inputs = depset([probes], transitive = [go.cc_toolchain_files]),
+                    outputs = [checked],
+                    mnemonic = "GoCheckLinkFlags",
+                    executable = go.toolchain._builder,
+                    arguments = ["checklinkflags", extld[1], probes.path, checked.path],
+                    env = go.env,
+                    toolchain = GO_TOOLCHAIN_LABEL,
+                    exec_group = exec_group,
+                )
+                verified.append(checked)
             for suffix in [".debug.refs" + target for target in suffixes] + [".pc.plan", ".pc.sites"]:
                 table = go.actions.declare_file(executable.basename + suffix, sibling = executable)
                 builder_args.add("-section_plan", table)
@@ -582,7 +604,7 @@ def emit_link(
         host_args.add("-prelink", prelink.path)
         host_outputs = [executable]
         if elf_template and dwarf_patch:
-            host_outputs = _elf_template(go, executable, fill, dwarf_patch, host_args, exec_group, patches, table_plans)
+            host_outputs = _elf_template(go, executable, fill, dwarf_patch, host_args, exec_group, patches, table_plans, debug_sites)
 
             # The checked displacement writes belong to GoElfFinalize only.
             patches = []
@@ -597,7 +619,7 @@ def emit_link(
                 patches.append(dwarf_patch)
         go.actions.run(
             inputs = depset(
-                direct = [prelink] + patches + [
+                direct = [prelink] + patches + verified + [
                     d._cgo_objects
                     for d in test_archives
                     if getattr(d, "_cgo_objects", None) != None
@@ -838,7 +860,9 @@ def _template_text(go, exe, linker, src, plan, exec_group, template_dwarf):
 # In sectionTag order in the SDK overlay. Only references from .debug_info.
 _DEBUG_TARGET_SUFFIXES = [".info", ".abbrev", ".line", ".rnglists", ".loclists", ".addr"]
 
-def _elf_template(go, exe, instructions, constants, host_args, exec_group, patches, table_plans):
+_FAST_SUFFIXES = _DEBUG_TARGET_SUFFIXES + [".info.prefix", ".rnglists.prefix", ".loclists.prefix"]
+
+def _elf_template(go, exe, instructions, constants, host_args, exec_group, patches, table_plans, debug_sites):
     """Keep both changing payloads out of the system linker action."""
 
     def output(suffix):
@@ -856,6 +880,9 @@ def _elf_template(go, exe, instructions, constants, host_args, exec_group, patch
         pc_patch = output(".pc.tables")
         actions = [("GoPCTables", "pctables", [pc_plan], pc_patch)]
         suffixes = [""] if len(table_plans) == 3 else _DEBUG_TARGET_SUFFIXES
+        if debug_sites:
+            refs.append(debug_sites)
+            suffixes = _FAST_SUFFIXES
         for suffix, plan in zip(suffixes, table_plans[:-2]):
             bases = output(".debug.bases" + suffix)
             host_outputs.append(bases)

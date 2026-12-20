@@ -405,3 +405,37 @@ func TestApplyConstants(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckLinkFlags(t *testing.T) {
+	dir := t.TempDir()
+	cc, plan, checked := filepath.Join(dir, "cc"), filepath.Join(dir, "plan"), filepath.Join(dir, "verified")
+	run := func(body string, probes [][]string, wantOK bool) {
+		t.Helper()
+		if err := os.WriteFile(cc, []byte("#!/bin/sh\n"+body+"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeCgoJSON(plan, probes); err != nil {
+			t.Fatal(err)
+		}
+		err := checkLinkFlags([]string{cc, plan, checked})
+		if (err == nil) != wantOK {
+			t.Fatalf("probe result for %q: %v", probes, err)
+		}
+		if _, err := os.Stat(checked); (err == nil) != wantOK {
+			t.Fatalf("unexpected probe stamp: %v", err)
+		}
+		if wantOK {
+			if err := os.Remove(checked); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	good := [][]string{{"-m64", "-no-pie"}, {"-m64", "-Wl,--compress-debug-sections=zlib"}}
+	run(`test "$1" = -m64 && test "$2" = -o && test -f "$5"`, good, true)
+	run("exit 1", good, false)
+	run("echo unknown", good, false)
+	run("echo unrecognized", good, false)
+	run("exit 0", nil, false)
+	run("exit 0", [][]string{{"-m64", "-static"}}, false)
+	run("exit 0", [][]string{{"-m64", "--sysroot=/usr", "-no-pie"}}, false)
+}
