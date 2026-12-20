@@ -1,4 +1,4 @@
-"""Recover a Go object from HTTP AC/CAS across a live edit."""
+"""Recover a Go object or host ELF from HTTP AC/CAS across a live edit."""
 
 import json
 import stat
@@ -14,13 +14,16 @@ from dwarf_blocks import grow
 from load_http import Handler
 from template import info, iterations
 
-CONSTANTS = "--constants" in sys.argv
-MODE = "const" if CONSTANTS else "template"
+ELF = "--elf" in sys.argv
+CONSTANTS = ELF or "--constants" in sys.argv
+MODE = "elf" if ELF else ("const" if CONSTANTS else "template")
+ACTION = "GoHostLink" if ELF else "GoPrelink"
+BLOB = "host_elf" if ELF else "object"
 TARGET = "//pkg/trace/sampler:sampler_test"
 NAME = "sampler_test"
 BASE = DD / "bazel-bin/pkg/trace/sampler/sampler_test_"
 INIT = json.loads((ROOT.parent / "cold.json").read_bytes())[MODE]["outputs"][NAME]
-TREE = BASE / (NAME + ".prelink")
+TREE = BASE / (NAME + (".host.elf" if ELF else ".prelink"))
 
 
 def run(label, port):
@@ -36,12 +39,16 @@ def run(label, port):
         "--noremote_cache_async",
         "--noremote_cache_compression",
         "--strategy=GoPrelink=linux-sandbox",
+        "--strategy=GoHostLink=linux-sandbox",
         "--execution_log_json_file=" + str(ROOT / (label + ".exec.json")),
     ]
     with (ROOT / (label + ".log")).open("w") as log:
         subprocess.run(args, stdout=log, stderr=subprocess.STDOUT, check=True)
     if CONSTANTS:
-        from template_constants import info as inspect_constants
+        if ELF:
+            from template_elf import info as inspect_constants
+        else:
+            from template_constants import info as inspect_constants
 
         row = inspect_constants(BASE / NAME, MODE)
         dump = subprocess.run(
@@ -77,12 +84,12 @@ def probe():
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.entries = {}
         server.trace = []
-        server.wanted = INIT["layout"]
-        server.tree_member = INIT["object"]
+        server.wanted = INIT["host_layout" if ELF else "layout"]
+        server.tree_member = INIT[BLOB]
         server.max_blob = 128 * 1024 * 1024
-        server.additional = {digest(p.read_bytes()) for p in TREE.iterdir()} | {
-            digest(b"")
-        }
+        server.additional = {digest(b""), INIT[BLOB]}
+        if not ELF:
+            server.additional.update(digest(p.read_bytes()) for p in TREE.iterdir())
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         outputs = {}
@@ -135,7 +142,7 @@ def event(label):
             i += 1
             continue
         row, i = decoder.raw_decode(data, i)
-        if row.get("targetLabel") != TARGET or row["mnemonic"] != "GoPrelink":
+        if row.get("targetLabel") != TARGET or row["mnemonic"] != ACTION:
             continue
         archives = {
             o["path"]: o["digest"]["hash"]
@@ -146,6 +153,11 @@ def event(label):
             p.endswith(("sampler_test.internal.a", ".normalized.a")) for p in archives
         ):
             raise ValueError("unexpected raw archive input")
+        if ELF and any(
+            o["path"].endswith((".instructions", ".dwarf.patch", ".dwarf.values"))
+            for o in row["inputs"]
+        ):
+            raise ValueError("unexpected patch input")
         selected.append(
             {
                 "key": row["digest"]["hash"],
@@ -182,7 +194,7 @@ def verify():
     ):
         raise ValueError("unexpected cache behavior")
     if (
-        len(a["shapes"]) != 1
+        len(a["shapes"]) != (0 if ELF else 1)
         or a["shapes"] != b["shapes"]
         or a["outputs"] != b["outputs"]
     ):
@@ -201,8 +213,13 @@ def verify():
     for k in ("archive", "shape", "object", "layout", "patch", "binary"):
         if (rows["base"][k] == rows["edit"][k]) != (k in ("shape", "object", "layout")):
             raise ValueError(k)
+    if ELF and (
+        rows["base"]["host_elf"] != rows["edit"]["host_elf"]
+        or rows["base"]["host_debug"] == rows["edit"]["host_debug"]
+    ):
+        raise ValueError("unexpected ELF template reuse")
     trace = json.loads((ROOT / "http.json").read_bytes())
-    for path in ("/ac/" + a["key"], "/cas/" + INIT["object"]):
+    for path in ("/ac/" + a["key"], "/cas/" + INIT[BLOB]):
         sizes = {method: size for method, key, size in trace if key == path}
         if sizes["PUT"] != sizes["GET"] or sizes["PUT"] <= 0:
             raise ValueError("missing AC/CAS transfer")
@@ -212,7 +229,7 @@ def verify():
         )
     )
     print(
-        "verified AC hit and go.o retrieval, miss on width change"
+        f"verified AC hit and {BLOB} retrieval, miss on width change"
         if CONSTANTS
         else "verified AC hit and go.o retrieval on a live edit, miss on growth"
     )
