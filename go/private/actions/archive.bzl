@@ -195,6 +195,22 @@ def emit_archive(go, source = None, _recompile_suffix = "", recompile_internal_d
             toolchain = GO_TOOLCHAIN_LABEL,
         )
 
+    # Shared across all links consuming this configured archive. No link
+    # options or target-specific reachability enter the shape action.
+    shape = None
+    if ("go_link_prune_local" in go._ctx.features and
+        "go_link_prune_local" not in go._ctx.disabled_features and
+        getattr(go.toolchain, "_symbol_linker", None)):
+        shape = go.actions.declare_file(out_lib.basename + ".shape.a", sibling = out_lib)
+        go.actions.run(
+            inputs = [out_lib],
+            outputs = [shape],
+            executable = go.toolchain._symbol_linker,
+            arguments = ["-rulesgo-shape", out_lib.path, shape.path],
+            mnemonic = "GoLinkShape",
+            toolchain = GO_TOOLCHAIN_LABEL,
+        )
+
     data = GoArchiveData(
         # TODO(#2578): reconsider the provider API. There's a lot of redundant
         # information here. Some fields are tuples instead of lists or dicts
@@ -224,6 +240,7 @@ def emit_archive(go, source = None, _recompile_suffix = "", recompile_internal_d
         _package_metadata = getattr(source, "_package_metadata", None),
         _imports = out_imports,
         _symbol_graph = graph,
+        _link_shape = shape,
 
         # Information on dependencies
         _dep_labels = tuple([d.data.label for d in direct]),

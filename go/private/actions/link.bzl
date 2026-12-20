@@ -159,8 +159,9 @@ def emit_link(
     load_enabled = "go_link_load" in go._ctx.features and "go_link_load" not in go._ctx.disabled_features
     load_control = "go_link_load_control" in go._ctx.features and "go_link_load_control" not in go._ctx.disabled_features
     measure_load = (replay or load_enabled or load_control) and load_index != None and graph_linker != None and go.sdk.version == "1.26.10" and go.mode.goarch == "amd64"
+    local_prune = "go_link_prune_local" in go._ctx.features and "go_link_prune_local" not in go._ctx.disabled_features
     prune = (
-        "go_link_prune" in go._ctx.features and "go_link_prune" not in go._ctx.disabled_features and
+        (local_prune or ("go_link_prune" in go._ctx.features and "go_link_prune" not in go._ctx.disabled_features)) and
         graph_linker != None and go.sdk.version == "1.26.10" and
         go.mode.goarch == "amd64" and go.sdk.goarch == "amd64" and
         not (split_link or relocs or dwarf or graph_link or fragments or measure_load)
@@ -173,18 +174,25 @@ def emit_link(
         not split_link and not go.coverage_enabled and
         not go.mode.race and not go.mode.msan
     )
-    prune_src = None
-    if prune and plan_link:
+    sources = {}
+    if prune and plan_link and local_prune:
+        # Only the executable's own repository. Keep the main archive,
+        # external dependencies and providers without shape support intact.
+        for d in depset(test_archives, transitive = [archive.transitive]).to_list():
+            if (d.file != archive.data.file and d.label.workspace_name == archive.data.label.workspace_name and
+                getattr(d, "_link_shape", None)):
+                sources[d.file] = d._link_shape
+    elif prune and plan_link:
         # Keep the experiment bounded to one archive per consumer. A selected
         # import can be the package under test or an ordinary Go dependency.
         selected = go._ctx.var.get("rules_go_prune_import", "")
         if len(test_archives) == 1 and (not selected or test_archives[0].importmap == selected):
-            prune_src = test_archives[0].file
+            sources[test_archives[0].file] = None
         elif selected:
             matches = {d.file: True for d in archive.transitive.to_list() if d.importmap == selected and d.file != archive.data.file}
             if len(matches) == 1:
-                prune_src = matches.keys()[0]
-    prune = prune_src != None
+                sources[matches.keys()[0]] = None
+    prune = bool(sources)
     config_args = go.builder_args(go, "link") if plan_link else builder_args
     tool_args = go.tool_args(go)
 
@@ -473,14 +481,13 @@ def emit_link(
         if prune:
             # Remove the original from the Go archive set only. Native, tool
             # and stamp inputs remain protected even if paths overlap.
-            src = prune_src
             others = depset(
-                direct = [f for f in archive.libs.to_list() if f != src] + stamp_inputs,
+                direct = [f for f in archive.libs.to_list() if f not in sources] + stamp_inputs,
                 transitive = [go.cc_toolchain_files, go.sdk.tools, go.stdlib.libs, archive.cgo_deps, archive.cgo_link_inputs, go.stdlib.cgo_link_inputs],
             )
-            plan, projected = _prune_text(go, executable, graph_linker, src, plan, skipped, others, builder_args, tool_args, exec_group)
+            plan, projected, skipped = _prune_text(go, executable, graph_linker, sources, plan, skipped, others, builder_args, tool_args, exec_group)
             link_inputs = others
-            extra_inputs = [plan, projected, skipped]
+            extra_inputs = [plan, skipped] + projected
         inputs = depset(extra_inputs, transitive = [link_inputs])
         unused_inputs_list = go.actions.declare_file(executable.basename + ".unused_archives", sibling = executable)
         outputs.append(unused_inputs_list)
@@ -612,37 +619,85 @@ def _cache_dwarf(go, executable, compact, sections, exec_group):
         exec_group = exec_group,
     )
 
-def _prune_text(go, exe, linker, src, plan, skipped, others, common, tool_args, exec_group):
-    """Split instruction bytes from reachability for one selected archive."""
+def _prune_text(go, exe, linker, sources, plan, skipped, others, common, tool_args, exec_group):
+    """Run one reachability pass, then project each archive independently."""
 
     def output(suffix):
         return go.actions.declare_file(exe.basename + suffix, sibling = exe)
 
-    shape = output(".shape.a")
     shape_plan = output(".shape.importcfg")
-    projected = output(".project.a")
     final_plan = output(".project.importcfg")
-    mask = output(".dead.json")
     unused = output(".reach.unused")
-    go.actions.run(
-        inputs = [src, plan],
-        outputs = [shape, shape_plan, final_plan],
-        mnemonic = "GoLinkShape",
-        executable = linker,
-        arguments = ["-rulesgo-shape", src.path, shape.path, plan.path, shape_plan.path, projected.path, final_plan.path],
-        toolchain = GO_TOOLCHAIN_LABEL,
-        exec_group = exec_group,
-    )
+    shapes = []
+    masks = []
+    projects = []
+    rows = []
+    multi = sources.values()[0] != None
+    for i, (src, shape) in enumerate(sources.items()):
+        prefix = ".prune/" + str(i) if multi else ""
+        projected = output(prefix + ".project.a")
+        mask = output(prefix + ".dead.json")
+        if multi:
+            rows.append(dict(Source = src.path, Shape = shape.path, Mask = mask.path, Projected = projected.path))
+        else:
+            shape = output(".shape.a")
+            go.actions.run(
+                inputs = [src, plan],
+                outputs = [shape, shape_plan, final_plan],
+                mnemonic = "GoLinkShape",
+                executable = linker,
+                arguments = ["-rulesgo-shape", src.path, shape.path, plan.path, shape_plan.path, projected.path, final_plan.path],
+                toolchain = GO_TOOLCHAIN_LABEL,
+                exec_group = exec_group,
+            )
+        shapes.append(shape)
+        masks.append(mask)
+        projects.append(projected)
+        go.actions.run(
+            inputs = [src, mask],
+            outputs = [projected],
+            mnemonic = "GoLinkProject",
+            executable = linker,
+            arguments = ["-rulesgo-project", src.path, mask.path, projected.path],
+            toolchain = GO_TOOLCHAIN_LABEL,
+            exec_group = exec_group,
+        )
+
+    if multi:
+        spec = output(".archives.json")
+        manifest = output(".reach.json")
+        shape_skip = output(".shape.skipped")
+        final_skip = output(".project.skipped")
+        go.actions.write(spec, json.encode(rows))
+        go.actions.run(
+            inputs = [spec, plan, skipped],
+            outputs = [shape_plan, final_plan, shape_skip, final_skip, manifest],
+            mnemonic = "GoLinkMap",
+            executable = linker,
+            arguments = ["-rulesgo-map", spec.path, plan.path, skipped.path, shape_plan.path, final_plan.path, shape_skip.path, final_skip.path, manifest.path],
+            toolchain = GO_TOOLCHAIN_LABEL,
+            exec_group = exec_group,
+        )
+        source = "manifest:" + manifest.path
+        shapes.append(manifest)
+        summary = output(".reach.count")
+        masks.append(summary)
+    else:
+        source = shapes[0].path
+        summary = masks[0]
+        shape_skip = skipped
+        final_skip = skipped
+
     reach = go.actions.args()
-    reach.add("-o", mask)
+    reach.add("-o", summary)
     reach.add("-graph_linker", linker)
-    reach.add("-reach_source", shape)
+    reach.add("-reach_source", source)
     reach.add("-plan_in", shape_plan)
-    reach.add("-skipped_archives", skipped)
+    reach.add("-skipped_archives", shape_skip)
     reach.add("-unused_inputs_list", unused)
     go.actions.run(
-        inputs = depset([linker, shape, shape_plan, skipped], transitive = [others]),
-        outputs = [mask, unused],
+        inputs = depset([linker, shape_plan, shape_skip] + shapes, transitive = [others]),
+        outputs = masks + [unused],
         unused_inputs_list = unused,
         mnemonic = "GoLinkReach",
         executable = go.toolchain._builder,
@@ -651,13 +706,4 @@ def _prune_text(go, exe, linker, src, plan, skipped, others, common, tool_args, 
         toolchain = GO_TOOLCHAIN_LABEL,
         exec_group = exec_group,
     )
-    go.actions.run(
-        inputs = [src, mask],
-        outputs = [projected],
-        mnemonic = "GoLinkProject",
-        executable = linker,
-        arguments = ["-rulesgo-project", src.path, mask.path, projected.path],
-        toolchain = GO_TOOLCHAIN_LABEL,
-        exec_group = exec_group,
-    )
-    return final_plan, projected
+    return final_plan, projects, final_skip

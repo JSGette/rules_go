@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 )
 
 var (
@@ -34,6 +35,14 @@ type textMask struct {
 func init() {
 	var err error
 	switch {
+	case len(os.Args) == 4 && os.Args[1] == "-rulesgo-shape":
+		var data []byte
+		data, _, err = readShape(os.Args[2])
+		if err == nil {
+			err = os.WriteFile(os.Args[3], data, 0666)
+		}
+	case len(os.Args) == 10 && os.Args[1] == "-rulesgo-map":
+		err = mapArchives(os.Args[2], os.Args[3], os.Args[4], os.Args[5], os.Args[6], os.Args[7], os.Args[8], os.Args[9])
 	case len(os.Args) == 8 && os.Args[1] == "-rulesgo-shape":
 		err = shapeArchive(os.Args[2], os.Args[3], os.Args[4], os.Args[5], os.Args[6], os.Args[7])
 	case len(os.Args) == 5 && os.Args[1] == "-rulesgo-project":
@@ -94,32 +103,100 @@ func readShape(path string) ([]byte, []textRange, error) {
 	return data, spans, nil
 }
 
+type archiveMapping struct {
+	Source, Shape, Projected, Mask string
+	Active                         bool
+}
+
+func readMappings(name string) ([]archiveMapping, error) {
+	b, err := os.ReadFile(name)
+	if err != nil {
+		return nil, err
+	}
+	var files []archiveMapping
+	err = json.Unmarshal(b, &files)
+	return files, err
+}
+
+// Resolve the plan by exact archive path. The mapping is derived solely
+// from Starlark paths and GoLinkPlan outputs, never from archive bytes.
+func remap(plan, shapePlan, projectedPlan string, files map[string]*archiveMapping) error {
+	cfg, err := os.ReadFile(plan)
+	if err != nil {
+		return err
+	}
+	shapes := strings.Split(string(cfg), "\n")
+	projects := append([]string(nil), shapes...)
+	for i, line := range shapes {
+		if !strings.HasPrefix(line, "packagefile ") {
+			continue
+		}
+		prefix, path, ok := strings.Cut(line, "=")
+		if f := files[path]; ok && f != nil {
+			f.Active = true
+			shapes[i] = prefix + "=" + f.Shape
+			projects[i] = prefix + "=" + f.Projected
+		}
+	}
+	if err := writeLines(shapePlan, shapes); err != nil {
+		return err
+	}
+	return writeLines(projectedPlan, projects)
+}
+
+func writeLines(path string, lines []string) error {
+	return os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0666)
+}
+
+func mapArchives(spec, plan, skipped, shapePlan, projectedPlan, shapeSkip, projectedSkip, manifest string) error {
+	entries, err := readMappings(spec)
+	if err != nil {
+		return err
+	}
+	files := map[string]*archiveMapping{}
+	for i := range entries {
+		f := &entries[i]
+		if files[f.Source] != nil || f.Source == "" || f.Shape == "" || f.Projected == "" || f.Mask == "" || f.Active {
+			return fmt.Errorf("invalid archive mapping for %q", f.Source)
+		}
+		files[f.Source] = f
+	}
+	if err = remap(plan, shapePlan, projectedPlan, files); err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(skipped)
+	if err != nil {
+		return err
+	}
+	shapes := strings.Split(string(raw), "\n")
+	projects := append([]string(nil), shapes...)
+	for i, path := range shapes {
+		if f := files[path]; f != nil {
+			if f.Active {
+				return fmt.Errorf("active archive marked unused: %s", path)
+			}
+			shapes[i], projects[i] = f.Shape, f.Projected
+		}
+	}
+	if err = writeLines(shapeSkip, shapes); err != nil {
+		return err
+	}
+	if err = writeLines(projectedSkip, projects); err != nil {
+		return err
+	}
+	data, err := json.Marshal(entries)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(manifest, data, 0666)
+}
+
 func shapeArchive(src, shape, plan, shapePlan, projected, projectedPlan string) error {
 	data, _, err := readShape(src)
 	if err != nil {
 		return err
 	}
-	cfg, err := os.ReadFile(plan)
-	if err != nil {
-		return err
-	}
-	rewrite := func(path, out string) error {
-		lines := bytes.Split(cfg, []byte("\n"))
-		for i, line := range lines {
-			if !bytes.HasPrefix(line, []byte("packagefile ")) {
-				continue
-			}
-			prefix, file, ok := bytes.Cut(line, []byte("="))
-			if ok && string(file) == src {
-				lines[i] = []byte(string(prefix) + "=" + path)
-			}
-		}
-		return os.WriteFile(out, bytes.Join(lines, []byte("\n")), 0666)
-	}
-	if err = rewrite(shape, shapePlan); err != nil {
-		return err
-	}
-	if err = rewrite(projected, projectedPlan); err != nil {
+	if err = remap(plan, shapePlan, projectedPlan, map[string]*archiveMapping{src: {Shape: shape, Projected: projected}}); err != nil {
 		return err
 	}
 	return os.WriteFile(shape, data, 0666)
@@ -131,17 +208,55 @@ func (l *Loader) WriteTextMask() bool {
 	if *reachOutput == "" {
 		return false
 	}
-	data, spans, err := readShape(*reachSource)
-	if err != nil {
-		log.Fatal(err)
-	}
-	mask := textMask{Shape: fmt.Sprintf("%x", sha256.Sum256(data)), Candidates: len(spans)}
-	members := map[int64][]*oReader{}
-	for _, r := range l.objs[goObjStart:] {
-		if absolute(r.loadFile) == absolute(*reachSource) {
-			members[r.loadOffset] = append(members[r.loadOffset], r)
+	files := []archiveMapping{{Shape: *reachSource, Mask: *reachOutput, Active: true}}
+	multi := strings.HasPrefix(*reachSource, "manifest:")
+	if multi {
+		var err error
+		files, err = readMappings(strings.TrimPrefix(*reachSource, "manifest:"))
+		if err != nil {
+			log.Fatal(err)
 		}
 	}
+	// Index object members once for the whole link. The same offset can
+	// occur in different archives and must never alias across packages.
+	members := map[string]map[int64][]*oReader{}
+	for _, r := range l.objs[goObjStart:] {
+		path := absolute(r.loadFile)
+		if members[path] == nil {
+			members[path] = map[int64][]*oReader{}
+		}
+		members[path][r.loadOffset] = append(members[path][r.loadOffset], r)
+	}
+	active := 0
+	for _, f := range files {
+		if !f.Active {
+			// No shape or original bytes are needed for an omitted archive.
+			if err := os.WriteFile(f.Mask, []byte(skippedMask), 0666); err != nil {
+				log.Fatal(err)
+			}
+			continue
+		}
+		active++
+		if err := l.writeArchiveMask(f, members[absolute(f.Shape)]); err != nil {
+			log.Fatal(err)
+		}
+	}
+	if multi {
+		if err := os.WriteFile(*reachOutput, []byte(fmt.Sprintf("%d\n", active)), 0666); err != nil {
+			log.Fatal(err)
+		}
+	}
+	return true
+}
+
+const skippedMask = `{"Skipped":true}`
+
+func (l *Loader) writeArchiveMask(f archiveMapping, members map[int64][]*oReader) error {
+	data, spans, err := readShape(f.Shape)
+	if err != nil {
+		return err
+	}
+	mask := textMask{Shape: fmt.Sprintf("%x", sha256.Sum256(data)), Candidates: len(spans)}
 	for _, span := range spans {
 		matches := members[span.Member]
 		if len(matches) != 1 {
@@ -155,18 +270,20 @@ func (l *Loader) WriteTextMask() bool {
 	}
 	b, err := json.Marshal(mask)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
-	if err = os.WriteFile(*reachOutput, b, 0666); err != nil {
-		log.Fatal(err)
-	}
-	return true
+	return os.WriteFile(f.Mask, b, 0666)
 }
 
 func projectArchive(src, manifest, out string) error {
 	b, err := os.ReadFile(manifest)
 	if err != nil {
 		return err
+	}
+	if bytes.Equal(b, []byte(skippedMask)) {
+		// Missing from both import configurations. Never expose a stale
+		// archive if a future change accidentally refers to this output.
+		return os.WriteFile(out, nil, 0666)
 	}
 	var mask textMask
 	if err = json.Unmarshal(b, &mask); err != nil {
