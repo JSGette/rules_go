@@ -44,9 +44,12 @@ func link(args []string) error {
 	buildInfoInputs := multiFlag{}
 	linkInputs := multiFlag{}
 	nativeObjects := multiFlag{}
+	dwarfFiles := multiFlag{}
 	archives := archiveMultiFlag{}
 	flags := flag.NewFlagSet("link", flag.ExitOnError)
 	goenv := envFlags(flags)
+	dwarfFused := flags.Bool("dwarf_fused", false, "Compress DWARF sections inside GoLink.")
+	flags.Var(&dwarfFiles, "dwarf_section", "Uncompressed debug section output, in dwarfNames order.")
 	main := flags.String("main", "", "Path to the main archive.")
 	// The main package path populates runtime/debug.BuildInfo.Path. For example,
 	// "golang.org/x/tools/cmd/stringer" identifies the executable package.
@@ -293,6 +296,12 @@ func link(args []string) error {
 	if *prelink != "" {
 		goargs = append(goargs, "-linkmode=external", "-tmpdir", *prelink)
 	}
+	if *dwarfFused || len(dwarfFiles) != 0 {
+		if !contentBuildID || *prelink != "" || (*dwarfFused && len(dwarfFiles) != 0) {
+			return fmt.Errorf("incompatible DWARF options")
+		}
+		goargs = append(goargs, "-compressdwarf=false")
+	}
 	goargs = append(goargs, *main)
 
 	if go123OrLater {
@@ -311,7 +320,13 @@ func link(args []string) error {
 		if err := goenv.runCommand(goargs); err != nil {
 			return err
 		}
-		if contentBuildID {
+		if *dwarfFused || len(dwarfFiles) != 0 {
+			if err := prepareDwarf(*outFile, *dwarfFused, dwarfFiles); err != nil {
+				return fmt.Errorf("preparing DWARF: %w", err)
+			}
+		}
+		// A split link gets its content ID after all section bytes are final.
+		if contentBuildID && len(dwarfFiles) == 0 {
 			if err := setContentBuildID(*outFile); err != nil {
 				return fmt.Errorf("error setting build ID: %v", err)
 			}

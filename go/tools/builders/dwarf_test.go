@@ -1,0 +1,123 @@
+package main
+
+import (
+	"bytes"
+	"debug/elf"
+	"encoding/binary"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+// Three sections and no program headers. The name table follows .debug_info
+// so splitting the file must update its offset without changing section indices.
+func dwarfFixture(t *testing.T) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	write := func(v any) {
+		if err := binary.Write(&b, binary.LittleEndian, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	names := "\x00.debug_info\x00.shstrtab\x00"
+	raw := bytes.Repeat([]byte("abcd"), 512)
+	off := (64 + len(raw) + len(names) + 7) &^ 7
+	h := elf.Header64{Type: uint16(elf.ET_EXEC), Machine: uint16(elf.EM_X86_64), Version: 1, Ehsize: 64, Shoff: uint64(off), Shentsize: 64, Shnum: 3, Shstrndx: 2}
+	copy(h.Ident[:], elf.ELFMAG+"\x02\x01\x01")
+	write(h)
+	b.Write(raw)
+	b.WriteString(names)
+	b.Write(make([]byte, off-b.Len()))
+	write(elf.Section64{})
+	write(elf.Section64{Name: 1, Type: uint32(elf.SHT_PROGBITS), Off: 64, Size: uint64(len(raw)), Addralign: 1})
+	write(elf.Section64{Name: 13, Type: uint32(elf.SHT_STRTAB), Off: uint64(64 + len(raw)), Size: uint64(len(names)), Addralign: 1})
+	return b.Bytes()
+}
+
+func TestDwarfRoundTrip(t *testing.T) {
+	raw := dwarfFixture(t)
+	if p := os.Getenv("DWARF_FIXTURE"); p != "" {
+		var err error
+		raw, err = os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	compact, parts, err := splitDwarf(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(compact) >= len(raw) || len(parts[0]) == 0 {
+		t.Fatal("did not extract debug_info")
+	}
+	dir := t.TempDir()
+	write := func(name string, b []byte) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, b, 0755); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	fused := write("fused", raw)
+	if err := prepareDwarf(fused, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{write("base", compact), filepath.Join(dir, "joined")}
+	for i, b := range parts {
+		path := write(dwarfNames[i], b)
+		if err := dwarfCompress([]string{path, path + ".z"}); err != nil {
+			t.Fatal(err)
+		}
+		args = append(args, path+".z")
+	}
+	if err := dwarfPack(args); err != nil {
+		t.Fatal(err)
+	}
+	a, err := os.ReadFile(fused)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(args[1])
+	if err != nil || !bytes.Equal(a, b) {
+		t.Fatalf("fused and split differ: %v", err)
+	}
+	f, err := elf.NewFile(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := elf.NewFile(bytes.NewReader(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Sections) != len(g.Sections) {
+		t.Fatal("section count changed")
+	}
+	for i, s := range f.Sections {
+		if s.Type == elf.SHT_NOBITS {
+			continue
+		}
+		in, e := s.Data()
+		out, e2 := g.Sections[i].Data()
+		if e != nil || e2 != nil || s.Name != g.Sections[i].Name || !bytes.Equal(in, out) {
+			t.Fatalf("section %q changed: %v %v", s.Name, e, e2)
+		}
+	}
+}
+
+func TestDwarfRejectMalformed(t *testing.T) {
+	b := dwarfFixture(t)
+	if _, _, err := splitDwarf(b[:len(b)-1]); err == nil {
+		t.Fatal("accepted truncated section table")
+	}
+	compact, _, err := splitDwarf(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := joinDwarf(compact, dwarfParts{}); err == nil {
+		t.Fatal("accepted missing debug section")
+	}
+	binary.LittleEndian.PutUint64(b[len(b)-128+8:], uint64(elf.SHF_ALLOC))
+	if _, _, err := splitDwarf(b); err == nil {
+		t.Fatal("accepted allocated debug section")
+	}
+}

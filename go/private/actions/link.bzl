@@ -133,8 +133,16 @@ def emit_link(
         "go_symbol_graph" not in go._ctx.disabled_features and
         graph_linker != None and go.mode.goarch == "amd64"
     )
+    dwarf_cache = "go_dwarf_cache" in go._ctx.features and "go_dwarf_cache" not in go._ctx.disabled_features
+    dwarf_fast = "go_dwarf_fast" in go._ctx.features and "go_dwarf_fast" not in go._ctx.disabled_features
+    dwarf = (
+        (dwarf_cache or dwarf_fast) and
+        go.sdk.version == "1.26.10" and go.mode.goarch == "amd64" and
+        not go.mode.pure and not go.mode.strip and not go.static_link and
+        not any([opt.startswith("-compressdwarf") or opt.startswith("--compressdwarf") or opt in ["-w", "-s"] for opt in gc_linkopts])
+    )
     plan_link = (
-        (graph_link or fragments or "go_link_plan" in go._ctx.features) and
+        (graph_link or fragments or dwarf or "go_link_plan" in go._ctx.features) and
         "go_link_plan" not in go._ctx.disabled_features and
         go.sdk.goos == "linux" and go.mode.goos == "linux" and
         go.mode.linkmode == LINKMODE_NORMAL and
@@ -266,7 +274,18 @@ def emit_link(
     if stamp_inputs:
         builder_args.add_all(stamp_inputs, before_each = "-stamp")
 
-    builder_args.add("-o", executable)
+    link_output = executable
+    sections = []
+    if plan_link and dwarf:
+        if dwarf_cache:
+            link_output = go.actions.declare_file(executable.basename + ".dwarf.elf", sibling = executable)
+            for name in _DWARF_SECTIONS:
+                section = go.actions.declare_file(executable.basename + ".debug_" + name, sibling = executable)
+                builder_args.add("-dwarf_section", section)
+                sections.append(section)
+        else:
+            builder_args.add("-dwarf_fused")
+    builder_args.add("-o", link_output)
     builder_args.add("-main", getattr(archive.data, "_go_file", archive.data.file) if split_link else archive.data.file)
     if emit_buildinfo:
         config_args.add("-main_package_path", buildinfo_main_package_path)
@@ -309,7 +328,7 @@ def emit_link(
     if emit_buildinfo and buildinfo_module_metadata:
         buildinfo_link_inputs = depset([buildinfo_module_metadata], transitive = [buildinfo_link_inputs])
     inputs = depset(transitive = [link_inputs, buildinfo_link_inputs])
-    outputs = [prelink] if split_link else [executable]
+    outputs = [prelink] if split_link else [link_output] + sections
     unused_inputs_list = None
     if plan_link:
         plan = go.actions.declare_file(executable.basename + ".link.importcfg", sibling = executable)
@@ -395,6 +414,9 @@ def emit_link(
         builder_args.add_all(link_inputs, before_each = "-link_input", expand_directories = False)
         builder_args.add("-link_input", go.toolchain._builder)
 
+    if sections:
+        _cache_dwarf(go, executable, link_output, sections, exec_group)
+
     go.actions.run(
         inputs = inputs,
         outputs = outputs,
@@ -472,3 +494,30 @@ def _extract_extldflags(gc_linkopts, extldflags):
         else:
             filtered_gc_linkopts.append(opt)
     return filtered_gc_linkopts, extldflags
+
+# Also used as the positional interface to the builder's dwarfpack command.
+_DWARF_SECTIONS = ["info", "line", "frame", "loclists", "rnglists"]
+
+def _cache_dwarf(go, executable, compact, sections, exec_group):
+    compressed = []
+    for section in sections:
+        part = go.actions.declare_file(section.basename + ".zlib", sibling = executable)
+        go.actions.run(
+            inputs = [section],
+            outputs = [part],
+            executable = go.toolchain._builder,
+            arguments = ["dwarfcompress", section.path, part.path],
+            mnemonic = "GoDwarfCompress",
+            toolchain = GO_TOOLCHAIN_LABEL,
+            exec_group = exec_group,
+        )
+        compressed.append(part)
+    go.actions.run(
+        inputs = [compact] + compressed,
+        outputs = [executable],
+        executable = go.toolchain._builder,
+        arguments = ["dwarfpack", compact.path, executable.path] + [f.path for f in compressed],
+        mnemonic = "GoDwarfPack",
+        toolchain = GO_TOOLCHAIN_LABEL,
+        exec_group = exec_group,
+    )

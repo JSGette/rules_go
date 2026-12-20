@@ -71,6 +71,10 @@ func main() {
 		action = genTestMain
 	case "link":
 		action = link
+	case "dwarfcompress":
+		action = dwarfCompress
+	case "dwarfpack":
+		action = dwarfPack
 	case "hostlink":
 		action = hostlink
 	case "gennogomain":

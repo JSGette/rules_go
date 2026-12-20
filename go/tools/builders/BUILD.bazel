@@ -3,6 +3,16 @@ load("//go/private:common.bzl", "RULES_GO_STDLIB_PREFIX")
 load("//go/private/rules:transition.bzl", "go_reset_target")
 
 go_test(
+    name = "dwarf_test",
+    size = "small",
+    srcs = [
+        "dwarf_test.go",
+        ":builder_srcs",
+    ],
+    x_defs = {"rulesGoStdlibPrefix": RULES_GO_STDLIB_PREFIX},
+)
+
+go_test(
     name = "linkplan_test",
     size = "small",
     srcs = [
@@ -181,6 +191,7 @@ filegroup(
         "compilepkg.go",
         "constants.go",
         "cover.go",
+        "dwarf.go",
         "edit.go",
         "embedcfg.go",
         "env.go",
