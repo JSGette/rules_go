@@ -161,7 +161,7 @@ def emit_link(
     measure_load = (replay or load_enabled or load_control) and load_index != None and graph_linker != None and go.sdk.version == "1.26.10" and go.mode.goarch == "amd64"
     prune = (
         "go_link_prune" in go._ctx.features and "go_link_prune" not in go._ctx.disabled_features and
-        len(test_archives) == 1 and graph_linker != None and go.sdk.version == "1.26.10" and
+        graph_linker != None and go.sdk.version == "1.26.10" and
         go.mode.goarch == "amd64" and go.sdk.goarch == "amd64" and
         not (split_link or relocs or dwarf or graph_link or fragments or measure_load)
     )
@@ -173,7 +173,18 @@ def emit_link(
         not split_link and not go.coverage_enabled and
         not go.mode.race and not go.mode.msan
     )
-    prune = prune and plan_link
+    prune_src = None
+    if prune and plan_link:
+        # Keep the experiment bounded to one archive per consumer. A selected
+        # import can be the package under test or an ordinary Go dependency.
+        selected = go._ctx.var.get("rules_go_prune_import", "")
+        if len(test_archives) == 1 and (not selected or test_archives[0].importmap == selected):
+            prune_src = test_archives[0].file
+        elif selected:
+            matches = {d.file: True for d in archive.transitive.to_list() if d.importmap == selected and d.file != archive.data.file}
+            if len(matches) == 1:
+                prune_src = matches.keys()[0]
+    prune = prune_src != None
     config_args = go.builder_args(go, "link") if plan_link else builder_args
     tool_args = go.tool_args(go)
 
@@ -462,12 +473,12 @@ def emit_link(
         if prune:
             # Remove the original from the Go archive set only. Native, tool
             # and stamp inputs remain protected even if paths overlap.
-            src = test_archives[0].file
+            src = prune_src
             others = depset(
                 direct = [f for f in archive.libs.to_list() if f != src] + stamp_inputs,
                 transitive = [go.cc_toolchain_files, go.sdk.tools, go.stdlib.libs, archive.cgo_deps, archive.cgo_link_inputs, go.stdlib.cgo_link_inputs],
             )
-            plan, projected = _prune_test_text(go, executable, graph_linker, src, plan, skipped, others, builder_args, tool_args, exec_group)
+            plan, projected = _prune_text(go, executable, graph_linker, src, plan, skipped, others, builder_args, tool_args, exec_group)
             link_inputs = others
             extra_inputs = [plan, projected, skipped]
         inputs = depset(extra_inputs, transitive = [link_inputs])
@@ -601,8 +612,8 @@ def _cache_dwarf(go, executable, compact, sections, exec_group):
         exec_group = exec_group,
     )
 
-def _prune_test_text(go, exe, linker, src, plan, skipped, others, common, tool_args, exec_group):
-    """Split instruction bytes from reachability for the internal test archive."""
+def _prune_text(go, exe, linker, src, plan, skipped, others, common, tool_args, exec_group):
+    """Split instruction bytes from reachability for one selected archive."""
 
     def output(suffix):
         return go.actions.declare_file(exe.basename + suffix, sibling = exe)
