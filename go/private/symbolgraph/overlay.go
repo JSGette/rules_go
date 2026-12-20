@@ -28,6 +28,7 @@ func main() {
 	paths[filepath.Join(internal, "loader/rulesgo_prune.go")] = filepath.Join(filepath.Dir(graph), "prune.go.in")
 	paths[filepath.Join(internal, "loader/rulesgo_load.go")] = filepath.Join(filepath.Dir(graph), "load.go.in")
 	paths[filepath.Join(internal, "ld/rulesgo_slots.go")] = filepath.Join(filepath.Dir(graph), "slots.go.in")
+	paths[filepath.Join(internal, "ld/rulesgo_sections.go")] = filepath.Join(filepath.Dir(graph), "sections.go.in")
 	patch := func(rel string, changes ...string) {
 		path := filepath.Join(internal, rel)
 		data, err := os.ReadFile(path)
@@ -84,7 +85,24 @@ func main() {
         d.wq.push(symIdx)`,
 		"func deadcode(ctxt *Link) {", "func deadcode(ctxt *Link) {\n defer loader.WriteGraphStats()",
 		"isgotype := d.ldr.IsGoType(symIdx)", "if d.ldr.MarkGraph(symIdx, d.mark) { continue }\n isgotype := d.ldr.IsGoType(symIdx)")
+	patch("ld/pcln.go",
+		"writePCToFunc(ctxt, sb, funcs, startLocations)", `if *pcRecipe!="" { deferPC(ctxt,s,funcs,startLocations) } else { writePCToFunc(ctxt, sb, funcs, startLocations) }`,
+		"writeFindFuncTab := func(_ *Link, s loader.Sym) {", `writeFindFuncTab := func(_ *Link, s loader.Sym) {
+ if *pcRecipe!="" { findSite=pcPlacement(ldr,s,size); return }`)
+	patch("ld/elf.go",
+		"func elfrelocsect(ctxt *Link, out *OutBuf, sect *sym.Section, syms []loader.Sym) {", `func elfrelocsect(ctxt *Link, out *OutBuf, sect *sym.Section, syms []loader.Sym) {
+ var refs []byte
+ if *sectionRefs!="" && sect.Name==".debug_info" {
+    refs=[]byte("RDS1")
+    defer func(){saveSectionFile(*sectionRefs,refs)}()
+ }`,
+		"rr, ok := extreloc(ctxt, ldr, s, r)", `if refs!=nil {
+    if tag:=sectionTag(ldr,r);tag!=0 {refs=addSectionRef(refs,ldr,s,r,tag);continue}
+ }
+ rr, ok := extreloc(ctxt, ldr, s, r)`)
 	patch("ld/data.go",
+		"if !target.IsDarwin() {\n\t\t\t\t\tnExtReloc++", `if !target.IsDarwin() && !(*sectionRefs!="" && ldr.SymSect(s).Name==".debug_info" && sectionTag(ldr,r)!=0) {
+ nExtReloc++`,
 		"o = 0\n\t\t\tif rs != 0 {\n\t\t\t\to = ldr.SymValue(rs)", `if relocPlans != nil && siz == 4 && !weak && (rt == objabi.R_CALL || rt == objabi.R_PCREL) && rst == sym.STEXT && deferRel32(ldr,s,rs,off,r.Add()) {
              continue
             }
@@ -108,6 +126,6 @@ func main() {
             Exit(0)
         }`,
 
-		"asmb(ctxt)\n\texitIfErrors()", "ctxt.loader.WriteTemplate(ctxt.Textp)\n initTextCache(ctxt)\n initRel32(ctxt)\n asmb(ctxt)\n exitIfErrors()\n finishRel32(ctxt)\n finishTextCache(ctxt)")
+		"asmb(ctxt)\n\texitIfErrors()", "ctxt.loader.WriteTemplate(ctxt.Textp)\n initTextCache(ctxt)\n initRel32(ctxt)\n asmb(ctxt)\n exitIfErrors()\n finishRel32(ctxt)\n finishPC()\n finishTextCache(ctxt)")
 	check(json.NewEncoder(os.Stdout).Encode(map[string]any{"Replace": paths}))
 }

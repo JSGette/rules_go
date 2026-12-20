@@ -26,7 +26,8 @@ const localRelocShards = 2
 
 type hostLayout struct {
 	Text, Info hostExtent
-	Relocated  bool `json:",omitempty"`
+	PC         *hostExtent `json:",omitempty"`
+	Relocated  bool        `json:",omitempty"`
 }
 
 func (e hostExtent) slice(data []byte) ([]byte, error) {
@@ -37,21 +38,41 @@ func (e hostExtent) slice(data []byte) ([]byte, error) {
 }
 
 func hostPlacements(raw []byte, object string, f, goFile *elf.File) (hostLayout, error) {
+	return hostSections(raw, object, f, goFile, nil)
+}
+func hostSections(raw []byte, object string, f, goFile *elf.File, extra map[string]hostExtent) (hostLayout, error) {
 	var layout hostLayout
+	var pending string
 	for _, line := range strings.Split(string(raw), "\n") {
 		fields := strings.Fields(line)
+		if len(fields) == 3 && pending != "" {
+			fields = append([]string{pending}, fields...)
+		}
+		pending = ""
+		if len(fields) == 1 && strings.HasPrefix(fields[0], ".debug_") {
+			pending = fields[0]
+		}
 		if len(fields) != 4 || fields[3] != object {
 			continue
 		}
 		name := fields[0]
 		var dest *hostExtent
+		var other hostExtent
 		switch name {
 		case ".text":
 			dest = &layout.Text
 		case ".debug_info":
 			dest = &layout.Info
 		default:
-			continue
+			if extra != nil {
+				if old, ok := extra[name]; ok {
+					other = old
+					dest = &other
+				}
+			}
+			if dest == nil {
+				continue
+			}
 		}
 		addr, aerr := strconv.ParseUint(fields[1], 0, 64)
 		size, serr := strconv.ParseUint(fields[2], 0, 64)
@@ -60,6 +81,9 @@ func hostPlacements(raw []byte, object string, f, goFile *elf.File) (hostLayout,
 			return layout, fmt.Errorf("invalid %s in host linker map", name)
 		}
 		*dest = hostExtent{addr - s.Addr, size}
+		if extra != nil {
+			extra[name] = *dest
+		}
 	}
 	if layout.Text.Size == 0 || layout.Info.Size == 0 {
 		return layout, fmt.Errorf("missing go.o text or debug info in GNU linker map")
@@ -117,7 +141,7 @@ func hostID(data []byte, verify bool) error {
 	return nil
 }
 
-func recordHostLayout(path, object, mapPath, output string, deferred bool) error {
+func recordHostLayout(path, object, mapPath, output string, deferred bool, bases string) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -138,12 +162,29 @@ func recordHostLayout(path, object, mapPath, output string, deferred bool) error
 	if err != nil {
 		return err
 	}
-	layout, err := hostPlacements(raw, object, f, obj)
+	var extents map[string]hostExtent
+	if bases != "" {
+		extents = map[string]hostExtent{".gopclntab": {}}
+		for _, name := range debugTargets {
+			extents[name] = hostExtent{}
+		}
+	}
+	layout, err := hostSections(raw, object, f, obj, extents)
 	if err != nil {
 		return err
 	}
 	if sec := f.Section(".debug_info"); sec.Flags != elf.SHF_COMPRESSED || sec.Addralign != 1 {
 		return fmt.Errorf("expected compressed .debug_info with unit alignment")
+	}
+	if bases != "" {
+		pc := extents[".gopclntab"]
+		if pc.Size == 0 {
+			return fmt.Errorf("missing gopclntab placement")
+		}
+		layout.PC = &pc
+		if err = saveDebugBases(bases, extents); err != nil {
+			return err
+		}
 	}
 	layout.Relocated = deferred
 	b, err := json.Marshal(layout)
@@ -156,7 +197,7 @@ func recordHostLayout(path, object, mapPath, output string, deferred bool) error
 // Recompress only the changed section with the C toolchain's own BFD
 // implementation. The Go zlib encoder would produce different ELF bytes.
 func elfDebug(args []string) error {
-	if len(args) != 5 {
+	if len(args) != 5 && len(args) != 6 {
 		return fmt.Errorf("elfdebug requires ELF, layout, constants, objcopy, output")
 	}
 	var layout hostLayout
@@ -183,6 +224,18 @@ func elfDebug(args []string) error {
 	patch, err := os.ReadFile(args[2])
 	if err != nil {
 		return err
+	}
+	if (layout.PC != nil) != (len(args) == 6) {
+		return fmt.Errorf("inconsistent DWARF patch inputs")
+	}
+	if len(args) == 6 {
+		refs, err := os.ReadFile(args[5])
+		if err != nil {
+			return err
+		}
+		if err = applyDebugRefs(info, refs); err != nil {
+			return err
+		}
 	}
 	if err = applyConstants(info, patch); err != nil {
 		return err
@@ -284,7 +337,7 @@ func repackInfo(data, part []byte) ([]byte, error) {
 }
 
 func elfFinalize(args []string) error {
-	if len(args) != 5 && len(args) != 5+localRelocShards {
+	if len(args) != 5 && len(args) != 5+localRelocShards && len(args) != 7+localRelocShards {
 		return fmt.Errorf("elffinalize requires ELF, layout, instructions, debug section, output")
 	}
 	var layout hostLayout
@@ -314,6 +367,15 @@ func elfFinalize(args []string) error {
 	patch, err := os.ReadFile(args[2])
 	if err != nil {
 		return err
+	}
+	if (layout.PC != nil) != (len(args) == 7+localRelocShards) {
+		return fmt.Errorf("inconsistent PC patch inputs")
+	}
+	if layout.PC != nil {
+		if err = fillPC(data, f, *layout.PC, args[5+localRelocShards:]); err != nil {
+			return err
+		}
+		args = args[:5+localRelocShards]
 	}
 	if layout.Relocated != (len(args) > 5) {
 		return fmt.Errorf("incorrect number of deferred ELF relocation patches")

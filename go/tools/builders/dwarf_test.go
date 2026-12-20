@@ -281,3 +281,63 @@ func TestHostBuildID(t *testing.T) {
 		t.Fatalf("GNU ID differs from host link after round trip: %v", err)
 	}
 }
+
+func TestDeferredSections(t *testing.T) {
+	le := binary.LittleEndian
+	words := func(header string, values ...uint32) []byte {
+		b := []byte(header)
+		for _, v := range values {
+			b = le.AppendUint32(b, v)
+		}
+		return b
+	}
+	bases := words("RDB1", 196, 102, 248, 33, 0, 0)
+	refs := append(words("RDS1", 1, 16), byte(1))
+	refs = append(refs, append(words("", 6, 4), byte(4))...)
+	patch, err := resolveDebugRefs(refs, bases)
+	if err != nil || !bytes.Equal(patch, words("RDP1", 1, 212, 6, 37)) {
+		t.Fatalf("DWARF resolve: %x %v", patch, err)
+	}
+	info := make([]byte, 10)
+	if err = applyDebugRefs(info, patch); err != nil || le.Uint32(info[1:]) != 212 || le.Uint32(info[6:]) != 37 {
+		t.Fatalf("DWARF apply: %x %v", info, err)
+	}
+	if applyDebugRefs(info, patch) == nil || applyDebugRefs(make([]byte, 9), patch) == nil {
+		t.Fatal("accepted duplicate or out of bounds reference")
+	}
+	for _, bad := range [][]byte{refs[:7], append(words("RDS1", 0, 1), 0), append(words("RDS1", 0, 1), 7), append(words("RDS1", 0, ^uint32(0)), 1), append(bytes.Clone(refs), refs[4:]...)} {
+		if _, err := resolveDebugRefs(bad, bases); err == nil {
+			t.Errorf("accepted invalid plan %x", bad)
+		}
+	}
+
+	// A function starting exactly on a subbucket and one crossing the 4 KiB
+	// boundary. The last bucket contains only two entries.
+	pc := words("RPC1", 4400, 0, 32, 256, 64, 4300, 48)
+	table, err := buildPC(pc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := words("RPT1", 28, 0, 32, 256, 96, 4300, 144, 4400, 0)
+	want = append(want, 0)
+	want = append(want, bytes.Repeat([]byte{1}, 15)...)
+	want = append(want, 1, 0, 0, 0, 0, 1)
+	if !bytes.Equal(table, want) {
+		t.Fatalf("PC table %x, want %x", table, want)
+	}
+	sites := words("RPS1", 40, 28, 4, 26)
+	target := make([]byte, 68)
+	if err = applyPC(target, sites, table); err != nil || !bytes.Equal(target[40:], table[8:36]) || !bytes.Equal(target[4:30], table[36:]) {
+		t.Fatalf("PC write: %x %v", target, err)
+	}
+	for _, bad := range [][]byte{sites[:12], words("RPS1", 4, 28, 28, 26), words("RPS1", 2, 28, 48, 26)} {
+		if applyPC(make([]byte, 68), bad, table) == nil {
+			t.Errorf("accepted invalid sites %x", bad)
+		}
+	}
+	for _, bad := range [][]byte{pc[:12], words("RPC1", 4, 4, 16), words("RPC1", 4, 0, 24), words("RPC1", 40, 0, 24, 0, 48)} {
+		if _, err = buildPC(bad); err == nil {
+			t.Errorf("accepted invalid PC plan %x", bad)
+		}
+	}
+}

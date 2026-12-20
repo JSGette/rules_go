@@ -1,0 +1,108 @@
+// Compiled into cmd/link/internal/ld for Go 1.26.10, Linux amd64 only.
+package ld
+
+import (
+	"cmd/internal/objabi"
+	"cmd/link/internal/loader"
+	"encoding/binary"
+	"flag"
+	"os"
+)
+
+// An empty flag leaves the original SDK generators and ELF records intact.
+var (
+	sectionRefs        = flag.String("rulesgo-debug-refs", "", "DWARF section references")
+	pcRecipe           = flag.String("rulesgo-pc-plan", "", "PC lookup inputs")
+	pcSites            = flag.String("rulesgo-pc-sites", "", "Go object PC placements")
+	funcSite, findSite [2]uint32 // distinct generators, joined by asmb
+)
+
+func saveSectionFile(path string, b []byte) {
+	if err := os.WriteFile(path, b, 0666); err != nil {
+		Exitf("saving %s: %v", path, err)
+	}
+}
+
+// Keep the tag order in sync with debugTargets in the builder. All other
+// writes, including absolute addresses, are still the host linker's job.
+func sectionTag(l *loader.Loader, r loader.Reloc) byte {
+	if r.Type() != objabi.R_DWARFSECREF || r.Siz() != 4 {
+		return 0
+	}
+	switch l.SymSect(r.Sym()).Name {
+	case ".debug_info":
+		return 1
+	case ".debug_abbrev":
+		return 2
+	case ".debug_line":
+		return 3
+	case ".debug_rnglists":
+		return 4
+	case ".debug_loclists":
+		return 5
+	case ".debug_addr":
+		return 6
+	}
+	return 0
+}
+
+func addSectionRef(b []byte, l *loader.Loader, s loader.Sym, r loader.Reloc, tag byte) []byte {
+	t := r.Sym()
+	off := l.SymValue(s) - int64(l.SymSect(s).Vaddr) + int64(r.Off())
+	add := l.SymValue(t) - int64(l.SymSect(t).Vaddr) + r.Add()
+	if off < 0 || off > 1<<32-4 || add < 0 || add > 1<<32-1 {
+		Exitf("unsupported DWARF reference at %d with addend %d", off, add)
+	}
+	b = binary.LittleEndian.AppendUint32(b, uint32(off))
+	b = binary.LittleEndian.AppendUint32(b, uint32(add))
+	return append(b, tag)
+}
+
+func pcPlacement(l *loader.Loader, s loader.Sym, n int64) [2]uint32 {
+	sect := l.SymSect(s)
+	if sect == nil || sect.Name != ".gopclntab" {
+		Exitf("unexpected PC section for %s", l.SymName(s))
+	}
+	off := l.SymValue(s) - int64(sect.Vaddr)
+	if off < 0 || n <= 0 || off+n > 1<<32-1 || n > l.SymSize(s) {
+		Exitf("invalid PC table placement")
+	}
+	return [2]uint32{uint32(off), uint32(n)}
+}
+
+// writeFuncs still uses startLocations. Keep the table's destination out
+// of the recipe so that changes elsewhere in .gopclntab can move the holes.
+func deferPC(ctxt *Link, s loader.Sym, funcs []loader.Sym, starts []uint32) {
+	l := ctxt.loader
+	base := l.SymValue(l.Lookup("runtime.text", 0))
+	last := funcs[len(funcs)-1]
+	end := l.SymValue(last) + l.SymSize(last) - base
+	if len(funcs) != len(starts) || base != l.SymValue(ctxt.Textp[0]) || last != ctxt.Textp[len(ctxt.Textp)-1] || end <= 0 || end > 1<<32-1 {
+		Exitf("unsupported PC text extent")
+	}
+	funcSite = pcPlacement(l, s, int64(8*len(funcs)+4))
+	le := binary.LittleEndian
+	b := le.AppendUint32([]byte("RPC1"), uint32(end))
+	var prev uint32
+	for i, f := range funcs {
+		b = le.AppendUint32(b, textOff(ctxt, f, base))
+		b = le.AppendUint32(b, starts[i]-prev)
+		prev = starts[i]
+	}
+	saveSectionFile(*pcRecipe, b)
+}
+
+func finishPC() {
+	if *pcRecipe == "" {
+		return
+	}
+	b := []byte("RPS1")
+	for _, site := range [][2]uint32{funcSite, findSite} {
+		if site[1] == 0 {
+			Exitf("missing PC generator")
+		}
+		b = binary.LittleEndian.AppendUint32(b, site[0])
+		b = binary.LittleEndian.AppendUint32(b, site[1])
+	}
+	saveSectionFile(*pcSites, b)
+}

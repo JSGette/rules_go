@@ -213,6 +213,7 @@ filegroup(
         "read.go",
         "relocate.go",
         "replicate.go",
+        "section_tables.go",
         "stdlib.go",
         "stdliblist.go",
     ] + select({

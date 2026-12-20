@@ -141,7 +141,8 @@ def emit_link(
         not go.mode.pure and not go.mode.strip and not go.static_link and
         not any([opt.startswith("-compressdwarf") or opt.startswith("--compressdwarf") or opt in ["-w", "-s"] for opt in gc_linkopts])
     )
-    local_relocs = "go_link_elf_slots" in go._ctx.features and "go_link_elf_slots" not in go._ctx.disabled_features
+    section_tables = "go_link_elf_sections" in go._ctx.features and "go_link_elf_sections" not in go._ctx.disabled_features
+    local_relocs = section_tables or ("go_link_elf_slots" in go._ctx.features and "go_link_elf_slots" not in go._ctx.disabled_features)
     local_slots = local_relocs or ("go_link_elf_pad" in go._ctx.features and "go_link_elf_pad" not in go._ctx.disabled_features)
     elf_template = local_slots or ("go_link_elf" in go._ctx.features and "go_link_elf" not in go._ctx.disabled_features)
     template_dwarf = (
@@ -398,6 +399,7 @@ def emit_link(
     if emit_buildinfo and buildinfo_module_metadata:
         buildinfo_link_inputs = depset([buildinfo_module_metadata], transitive = [buildinfo_link_inputs])
     inputs = depset(transitive = [link_inputs, buildinfo_link_inputs])
+    table_plans = []
     patches = []
     fill = None
     dwarf_patch = None
@@ -452,6 +454,12 @@ def emit_link(
             builder_args.add("-prelink", prelink.path)
         if local_slots:
             builder_args.add("-template_slots")
+        if section_tables and local_relocs:
+            for suffix in [".debug.refs", ".pc.plan", ".pc.sites"]:
+                table = go.actions.declare_file(executable.basename + suffix, sibling = executable)
+                builder_args.add("-section_plan", table)
+                outputs.append(table)
+                table_plans.append(table)
         if relocs or local_relocs:
             if slots:
                 tool_args.add("-rulesgo-slots")
@@ -572,7 +580,7 @@ def emit_link(
         host_args.add("-prelink", prelink.path)
         host_outputs = [executable]
         if elf_template and dwarf_patch:
-            host_outputs = _elf_template(go, executable, fill, dwarf_patch, host_args, exec_group, patches)
+            host_outputs = _elf_template(go, executable, fill, dwarf_patch, host_args, exec_group, patches, table_plans)
 
             # The checked displacement writes belong to GoElfFinalize only.
             patches = []
@@ -825,7 +833,7 @@ def _template_text(go, exe, linker, src, plan, exec_group, template_dwarf):
     )
     return mapped, shape, layout, fill, dwarf_patch
 
-def _elf_template(go, exe, instructions, constants, host_args, exec_group, patches):
+def _elf_template(go, exe, instructions, constants, host_args, exec_group, patches, table_plans):
     """Keep both changing payloads out of the system linker action."""
 
     def output(suffix):
@@ -836,13 +844,37 @@ def _elf_template(go, exe, instructions, constants, host_args, exec_group, patch
     debug = output(".host.debug")
     host_args.add("-o", binary)
     host_args.add("-elf_layout", layout)
+    host_outputs = [binary, layout]
+    refs = []
+    if table_plans:
+        debug_plan, pc_plan, sites = table_plans
+        bases = output(".debug.bases")
+        host_outputs.append(bases)
+        host_args.add("-debug_bases", bases)
+        debug_patch = output(".debug.reloc")
+        pc_patch = output(".pc.tables")
+        for mnemonic, command, inputs, result in [
+            ("GoPCTables", "pctables", [pc_plan], pc_patch),
+            ("GoDwarfRelocate", "dwarfrelocate", [debug_plan, bases], debug_patch),
+        ]:
+            go.actions.run(
+                inputs = inputs,
+                outputs = [result],
+                mnemonic = mnemonic,
+                executable = go.toolchain._builder,
+                arguments = [command] + [f.path for f in inputs] + [result.path],
+                toolchain = GO_TOOLCHAIN_LABEL,
+                exec_group = exec_group,
+            )
+        patches = patches + [sites, pc_patch]
+        refs = [debug_patch]
     objcopy = go.cgo_tools.cc_toolchain.objcopy_executable
     go.actions.run(
-        inputs = depset([binary, layout, constants], transitive = [go.cc_toolchain_files]),
+        inputs = depset([binary, layout, constants] + refs, transitive = [go.cc_toolchain_files]),
         outputs = [debug],
         mnemonic = "GoElfDebug",
         executable = go.toolchain._builder,
-        arguments = ["elfdebug", binary.path, layout.path, constants.path, objcopy, debug.path],
+        arguments = ["elfdebug", binary.path, layout.path, constants.path, objcopy, debug.path] + [p.path for p in refs],
         env = go.env,
         toolchain = GO_TOOLCHAIN_LABEL,
         exec_group = exec_group,
@@ -856,4 +888,4 @@ def _elf_template(go, exe, instructions, constants, host_args, exec_group, patch
         toolchain = GO_TOOLCHAIN_LABEL,
         exec_group = exec_group,
     )
-    return [binary, layout]
+    return host_outputs

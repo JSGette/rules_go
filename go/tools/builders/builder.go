@@ -79,6 +79,10 @@ func main() {
 		action = dwarfPack
 	case "relocate":
 		action = relocateText
+	case "pctables":
+		action = pcTables
+	case "dwarfrelocate":
+		action = dwarfRelocate
 	case "elfdebug":
 		action = elfDebug
 	case "elffinalize":

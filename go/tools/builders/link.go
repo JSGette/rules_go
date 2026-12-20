@@ -52,6 +52,8 @@ func link(args []string) error {
 	dwarfFused := flags.Bool("dwarf_fused", false, "Compress DWARF sections inside GoLink.")
 	flags.Var(&relocFiles, "reloc_plan", "Deferred rel32 plan in shard order.")
 	flags.Var(&dwarfFiles, "dwarf_section", "Uncompressed debug section output, in dwarfNames order.")
+	var sectionFiles multiFlag
+	flags.Var(&sectionFiles, "section_plan", "DWARF references, PC plan and PC placements in order.")
 	templateSlots := flags.Bool("template_slots", false, "Reserve space within the test archive.")
 	templateDwarf := flags.Bool("template_dwarf", false, "Defer DWARF integer constant values.")
 	template := flags.String("template_archive", "", "Archive with deferred instruction bytes.")
@@ -97,6 +99,9 @@ func link(args []string) error {
 		return err
 	}
 	deferred := len(relocFiles) > 0
+	if len(sectionFiles) != 0 && (len(sectionFiles) != 3 || !deferred || !*templateSlots) {
+		return fmt.Errorf("section plans require local relocations")
+	}
 	shards := relocShards
 	if *templateSlots {
 		if !*templateDwarf {
@@ -115,7 +120,7 @@ func link(args []string) error {
 	if *graphLinker != "" {
 		for _, arg := range toolArgs {
 			switch strings.SplitN(strings.TrimLeft(arg, "-"), "=", 2)[0] {
-			case "rulesgo-local-slots", "rulesgo-relocs", "rulesgo-template", "rulesgo-layout", "rulesgo-template-dwarf":
+			case "rulesgo-debug-refs", "rulesgo-pc-plan", "rulesgo-pc-sites", "rulesgo-local-slots", "rulesgo-relocs", "rulesgo-template", "rulesgo-layout", "rulesgo-template-dwarf":
 				return fmt.Errorf("reserved relocation flag %q", arg)
 			}
 		}
@@ -266,6 +271,9 @@ func link(args []string) error {
 				goargs = append(goargs, "-rulesgo-template-dwarf")
 			}
 		}
+		if len(sectionFiles) > 0 {
+			goargs = append(goargs, "-rulesgo-debug-refs="+sectionFiles[0], "-rulesgo-pc-plan="+sectionFiles[1], "-rulesgo-pc-sites="+sectionFiles[2])
+		}
 		for _, path := range relocFiles {
 			goargs = append(goargs, "-rulesgo-relocs="+path)
 		}
@@ -369,7 +377,9 @@ func link(args []string) error {
 	}
 	if *prelink != "" {
 		version := 1
-		if deferred && *templateSlots {
+		if len(sectionFiles) > 0 {
+			version = 6
+		} else if deferred && *templateSlots {
 			version = 5
 		} else if deferred {
 			version = 2

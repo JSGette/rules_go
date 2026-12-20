@@ -489,6 +489,7 @@ func hostlink(args []string) error {
 	flags := flag.NewFlagSet("hostlink", flag.ContinueOnError)
 	e := envFlags(flags)
 	tree := flags.String("prelink", "", "Input prelink tree.")
+	debugBases := flags.String("debug_bases", "", "Section offsets for deferred DWARF references.")
 	elfLayout := flags.String("elf_layout", "", "Capture a GNU BFD ELF template and go.o offsets.")
 	dwarfPatch := flags.String("dwarf_patch", "", "DWARF integer values for a Go object template.")
 	fill := flags.String("template_patch", "", "Live instruction bytes for a Go object template.")
@@ -517,9 +518,9 @@ func hostlink(args []string) error {
 	deferred := *fill == "" && plan.Version == 2 && len(patches) == relocShards && plan.SDK == "go1.26.10"
 	valid := (plan.Version == 4) == (*dwarfPatch != "") && (ordinary || deferred || template)
 	if *elfLayout != "" {
-		valid = (plan.Version == 4 || plan.Version == 5) && plan.SDK == "go1.26.10" && plan.ContentBuildID && *dwarfPatch == "" && *fill == "" && len(patches) == 0
+		valid = (plan.Version == 4 || plan.Version == 5 || plan.Version == 6) && plan.SDK == "go1.26.10" && plan.ContentBuildID && *dwarfPatch == "" && *fill == "" && len(patches) == 0
 	}
-	if !valid || plan.NativeInsertIndex < 0 || plan.NativeInsertIndex > len(plan.Args) {
+	if (plan.Version == 6) != (*debugBases != "") || !valid || plan.NativeInsertIndex < 0 || plan.NativeInsertIndex > len(plan.Args) {
 		return fmt.Errorf("unsupported or invalid prelink recipe")
 	}
 	if err := validatePrelinkSDKVersions(runtime.Version(), plan.SDK); err != nil {
@@ -588,7 +589,7 @@ func hostlink(args []string) error {
 		return err
 	}
 	if *elfLayout != "" {
-		return recordHostLayout(*output, filepath.Join(*tree, "go.o"), mapPath, *elfLayout, plan.Version == 5)
+		return recordHostLayout(*output, filepath.Join(*tree, "go.o"), mapPath, *elfLayout, plan.Version >= 5, *debugBases)
 	}
 	if err := finalizePrelinkELF(*output); err != nil {
 		return fmt.Errorf("finalizing prelink executable: %w", err)
