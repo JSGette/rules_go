@@ -73,6 +73,8 @@ func main() {
 		action = link
 	case "dwarfcompress":
 		action = dwarfCompress
+	case "dwarfdeflate":
+		action = dwarfDeflate
 	case "dwarfpack":
 		action = dwarfPack
 	case "hostlink":

@@ -2,8 +2,11 @@ package main
 
 import (
 	"bytes"
+	"compress/zlib"
 	"debug/elf"
 	"encoding/binary"
+	"io"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"testing"
@@ -119,5 +122,60 @@ func TestDwarfRejectMalformed(t *testing.T) {
 	binary.LittleEndian.PutUint64(b[len(b)-128+8:], uint64(elf.SHF_ALLOC))
 	if _, _, err := splitDwarf(b); err == nil {
 		t.Fatal("accepted allocated debug section")
+	}
+}
+
+func TestDwarfFragments(t *testing.T) {
+	for _, n := range []int{0, 1, 5, 6, 7, 4095, 65520, 65521, 65522, 65535, 65536, 65537, 98304, 98305, 516738, 4195000} {
+		raw := make([]byte, n)
+		rand.New(rand.NewSource(int64(n))).Read(raw)
+		for _, section := range []string{".debug_info", ".debug_loclists"} {
+			var pieces [][]byte
+			for i := range 6 {
+				p := dwarfRange(section, raw, i, 6)
+				b, err := compressDwarfBlock(p)
+				if err != nil {
+					t.Fatal(err)
+				}
+				pieces = append(pieces, b)
+			}
+			compressed, err := joinDwarfBlocks(pieces)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n == 0 {
+				if len(compressed) != 0 {
+					t.Fatal("expected empty section")
+				}
+				continue
+			}
+			if binary.LittleEndian.Uint64(compressed[8:]) != uint64(n) {
+				t.Fatalf("bad length for %d", n)
+			}
+			stream := bytes.NewReader(compressed[24:])
+			reader, err := zlib.NewReader(stream)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := io.ReadAll(reader)
+			if err != nil || !bytes.Equal(raw, out) || stream.Len() != 0 {
+				t.Fatalf("%s, n=%d: %v, trailing=%d", section, n, err, stream.Len())
+			}
+			if err := reader.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+func TestDwarfBadBlock(t *testing.T) {
+	b, err := compressDwarfBlock([]byte("sample"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range [][]byte{nil, b[:11], b[:len(b)-1], make([]byte, 12)} {
+		if _, err := joinDwarfBlocks([][]byte{bad}); err == nil {
+			t.Fatal("accepted malformed block")
+		}
 	}
 }

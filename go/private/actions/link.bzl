@@ -133,7 +133,8 @@ def emit_link(
         "go_symbol_graph" not in go._ctx.disabled_features and
         graph_linker != None and go.mode.goarch == "amd64"
     )
-    dwarf_cache = "go_dwarf_cache" in go._ctx.features and "go_dwarf_cache" not in go._ctx.disabled_features
+    dwarf_blocks = "go_dwarf_blocks" in go._ctx.features and "go_dwarf_blocks" not in go._ctx.disabled_features
+    dwarf_cache = (dwarf_blocks or "go_dwarf_cache" in go._ctx.features) and "go_dwarf_cache" not in go._ctx.disabled_features
     dwarf_fast = "go_dwarf_fast" in go._ctx.features and "go_dwarf_fast" not in go._ctx.disabled_features
     dwarf = (
         (dwarf_cache or dwarf_fast) and
@@ -280,9 +281,11 @@ def emit_link(
         if dwarf_cache:
             link_output = go.actions.declare_file(executable.basename + ".dwarf.elf", sibling = executable)
             for name in _DWARF_SECTIONS:
-                section = go.actions.declare_file(executable.basename + ".debug_" + name, sibling = executable)
-                builder_args.add("-dwarf_section", section)
-                sections.append(section)
+                for index in range(6 if dwarf_blocks else 1):
+                    suffix = ".part" + str(index) if dwarf_blocks else ""
+                    section = go.actions.declare_file(executable.basename + ".debug_" + name + suffix, sibling = executable)
+                    builder_args.add("-dwarf_section", section)
+                    sections.append(section)
         else:
             builder_args.add("-dwarf_fused")
     builder_args.add("-o", link_output)
@@ -499,14 +502,15 @@ def _extract_extldflags(gc_linkopts, extldflags):
 _DWARF_SECTIONS = ["info", "line", "frame", "loclists", "rnglists"]
 
 def _cache_dwarf(go, executable, compact, sections, exec_group):
+    blocks = len(sections) > len(_DWARF_SECTIONS)
     compressed = []
     for section in sections:
-        part = go.actions.declare_file(section.basename + ".zlib", sibling = executable)
+        part = go.actions.declare_file(section.basename + (".deflate" if blocks else ".zlib"), sibling = executable)
         go.actions.run(
             inputs = [section],
             outputs = [part],
             executable = go.toolchain._builder,
-            arguments = ["dwarfcompress", section.path, part.path],
+            arguments = ["dwarfdeflate" if blocks else "dwarfcompress", section.path, part.path],
             mnemonic = "GoDwarfCompress",
             toolchain = GO_TOOLCHAIN_LABEL,
             exec_group = exec_group,

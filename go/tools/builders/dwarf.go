@@ -216,11 +216,14 @@ func prepareDwarf(path string, fused bool, files []string) error {
 			return err
 		}
 	} else {
-		if len(files) != len(parts) {
-			return fmt.Errorf("expected %d DWARF outputs", len(parts))
+		if len(files) == 0 || len(files)%len(parts) != 0 {
+			return fmt.Errorf("expected equal numbers of outputs per DWARF section")
 		}
+		count := len(files) / len(parts)
 		for i, p := range files {
-			if err = os.WriteFile(p, parts[i], 0666); err != nil {
+			section := i / count
+			raw := dwarfRange(dwarfNames[section], parts[section], i%count, count)
+			if err = os.WriteFile(p, raw, 0666); err != nil {
 				return err
 			}
 		}
@@ -244,7 +247,7 @@ func dwarfCompress(args []string) error {
 }
 
 func dwarfPack(args []string) error {
-	if len(args) != 2+len(dwarfNames) {
+	if len(args) <= 2 || (len(args)-2)%len(dwarfNames) != 0 {
 		return fmt.Errorf("dwarfpack requires an ELF, output and all section inputs")
 	}
 	data, err := os.ReadFile(args[0])
@@ -252,8 +255,10 @@ func dwarfPack(args []string) error {
 		return err
 	}
 	var parts dwarfParts
-	for i, p := range args[2:] {
-		if parts[i], err = os.ReadFile(p); err != nil {
+	count := (len(args) - 2) / len(parts)
+	for i := range parts {
+		start := 2 + i*count
+		if parts[i], err = readDwarfPart(args[start : start+count]); err != nil {
 			return err
 		}
 	}

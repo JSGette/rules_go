@@ -192,6 +192,7 @@ filegroup(
         "constants.go",
         "cover.go",
         "dwarf.go",
+        "dwarf_blocks.go",
         "edit.go",
         "embedcfg.go",
         "env.go",
