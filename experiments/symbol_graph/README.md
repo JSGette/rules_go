@@ -6,6 +6,7 @@ See [replaying relocated text](SLOTS.md) for the layout and seed experiment.
 See [DWARF section actions](DWARF.md) for a seed-free experiment with the Bazel action cache.
 See [bounded DWARF blocks](BLOCKS.md) for reuse within a section.
 See [deferred text relocations](RELOCATIONS.md) for seed-free GoRelocate actions.
+See [shared standard library symbol classes](LOAD.md) for caching part of LoadSyms.
 
 Experimental flag `--features=go_symbol_graph`. This includes the
 [package plan](../link_plan/README.md) unless that feature is disabled.
