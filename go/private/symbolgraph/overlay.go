@@ -22,6 +22,7 @@ func main() {
 	internal := filepath.Join(root, "src/cmd/link/internal")
 	paths := map[string]string{filepath.Join(internal, "loader/rulesgo_graph.go"): graph}
 	paths[filepath.Join(internal, "loader/rulesgo_cpu_linux.go")] = filepath.Join(filepath.Dir(graph), "cpu_linux.go.in")
+	paths[filepath.Join(internal, "loader/rulesgo_prune.go")] = filepath.Join(filepath.Dir(graph), "prune.go.in")
 	paths[filepath.Join(internal, "loader/rulesgo_load.go")] = filepath.Join(filepath.Dir(graph), "load.go.in")
 	paths[filepath.Join(internal, "ld/rulesgo_slots.go")] = filepath.Join(filepath.Dir(graph), "slots.go.in")
 	patch := func(rel string, changes ...string) {
@@ -65,7 +66,7 @@ func main() {
 		"l.outer = make([]Sym, l.NSym(), l.NSym()+1000)", `l.outer = make([]Sym, l.NSym(), l.NSym()+1000)
          finishLoad.write(l)`,
 		"roObject, readonly, err := f.Slice", "graphOffset := f.Offset()\n roObject, readonly, err := f.Slice",
-		"l.addObj(lib.Pkg, or)", "if *loadIndexPath!=\"\" { or.loadFile=f.File().Name(); or.loadOffset=graphOffset }\n or.graph = loadGraph(f.File().Name(),graphOffset,roObject,or.NAlldef())\n l.addObj(lib.Pkg, or)",
+		"l.addObj(lib.Pkg, or)", "if *reachOutput!=\"\" || *loadIndexPath!=\"\" { or.loadFile=f.File().Name(); or.loadOffset=graphOffset }\n or.graph = loadGraph(f.File().Name(),graphOffset,roObject,or.NAlldef())\n l.addObj(lib.Pkg, or)",
 		"// load flags of package refs", `// load flags of package refs
   if r.graph != nil {
    for _, ref := range r.graph.iface { l.SetAttrUsedInIface(l.resolve(r,ref),true) }
@@ -92,6 +93,12 @@ func main() {
   } else {st.relocsym(s,P)}
   if ldr.IsGeneratedSym(s)`)
 	patch("ld/main.go",
+		"deadcode(ctxt)", `deadcode(ctxt)
+        exitIfErrors()
+        if ctxt.loader.WriteTextMask() {
+            ctxt.Out.Close()
+            Exit(0)
+        }`,
 
 		"asmb(ctxt)\n\texitIfErrors()", "initTextCache(ctxt)\n initRel32(ctxt)\n asmb(ctxt)\n exitIfErrors()\n finishRel32(ctxt)\n finishTextCache(ctxt)")
 	check(json.NewEncoder(os.Stdout).Encode(map[string]any{"Replace": paths}))

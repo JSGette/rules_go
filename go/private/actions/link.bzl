@@ -159,14 +159,21 @@ def emit_link(
     load_enabled = "go_link_load" in go._ctx.features and "go_link_load" not in go._ctx.disabled_features
     load_control = "go_link_load_control" in go._ctx.features and "go_link_load_control" not in go._ctx.disabled_features
     measure_load = (replay or load_enabled or load_control) and load_index != None and graph_linker != None and go.sdk.version == "1.26.10" and go.mode.goarch == "amd64"
+    prune = (
+        "go_link_prune" in go._ctx.features and "go_link_prune" not in go._ctx.disabled_features and
+        len(test_archives) == 1 and graph_linker != None and go.sdk.version == "1.26.10" and
+        go.mode.goarch == "amd64" and go.sdk.goarch == "amd64" and
+        not (split_link or relocs or dwarf or graph_link or fragments or measure_load)
+    )
     plan_link = (
-        (measure_load or relocs or graph_link or fragments or dwarf or "go_link_plan" in go._ctx.features) and
+        (prune or measure_load or relocs or graph_link or fragments or dwarf or "go_link_plan" in go._ctx.features) and
         "go_link_plan" not in go._ctx.disabled_features and
         go.sdk.goos == "linux" and go.mode.goos == "linux" and
         go.mode.linkmode == LINKMODE_NORMAL and
         not split_link and not go.coverage_enabled and
         not go.mode.race and not go.mode.msan
     )
+    prune = prune and plan_link
     config_args = go.builder_args(go, "link") if plan_link else builder_args
     tool_args = go.tool_args(go)
 
@@ -305,7 +312,8 @@ def emit_link(
                     sections.append(section)
         else:
             builder_args.add("-dwarf_fused")
-    builder_args.add("-o", link_output)
+    if not prune:
+        builder_args.add("-o", link_output)
     builder_args.add("-main", getattr(archive.data, "_go_file", archive.data.file) if split_link else archive.data.file)
     if emit_buildinfo:
         config_args.add("-main_package_path", buildinfo_main_package_path)
@@ -351,6 +359,7 @@ def emit_link(
     patches = []
     outputs = [prelink] if prelink else [link_output] + sections
     unused_inputs_list = None
+    link_args = [builder_args]
     if plan_link:
         plan = go.actions.declare_file(executable.basename + ".link.importcfg", sibling = executable)
         skipped = go.actions.declare_file(executable.basename + ".link.skipped", sibling = executable)
@@ -450,12 +459,27 @@ def emit_link(
                 extra_inputs.append(std_graphs)
                 tool_args.add("-rulesgo-stdlib-root", go.stdlib.root_file.path)
                 tool_args.add("-rulesgo-stdlib-graphs", std_graphs.path)
+        if prune:
+            # Remove the original from the Go archive set only. Native, tool
+            # and stamp inputs remain protected even if paths overlap.
+            src = test_archives[0].file
+            others = depset(
+                direct = [f for f in archive.libs.to_list() if f != src] + stamp_inputs,
+                transitive = [go.cc_toolchain_files, go.sdk.tools, go.stdlib.libs, archive.cgo_deps, archive.cgo_link_inputs, go.stdlib.cgo_link_inputs],
+            )
+            plan, projected = _prune_test_text(go, executable, graph_linker, src, plan, skipped, others, builder_args, tool_args, exec_group)
+            link_inputs = others
+            extra_inputs = [plan, projected, skipped]
         inputs = depset(extra_inputs, transitive = [link_inputs])
         unused_inputs_list = go.actions.declare_file(executable.basename + ".unused_archives", sibling = executable)
         outputs.append(unused_inputs_list)
-        builder_args.add("-plan_in", plan)
-        builder_args.add("-skipped_archives", skipped)
-        builder_args.add("-unused_inputs_list", unused_inputs_list)
+        final_args = go.actions.args() if prune else builder_args
+        if prune:
+            final_args.add("-o", link_output)
+            link_args.append(final_args)
+        final_args.add("-plan_in", plan)
+        final_args.add("-skipped_archives", skipped)
+        final_args.add("-unused_inputs_list", unused_inputs_list)
     elif emit_buildinfo:
         # reachableModules reads only metadata and imports manifests reachable
         # from the main package. Keep archives, tools, and native inputs even if
@@ -476,7 +500,7 @@ def emit_link(
         unused_inputs_list = unused_inputs_list,
         mnemonic = "GoPrelink" if prelink else "GoLink",
         executable = go.toolchain._builder,
-        arguments = [builder_args, "--", tool_args],
+        arguments = link_args + ["--", tool_args],
         env = go.env,
         toolchain = GO_TOOLCHAIN_LABEL,
         exec_group = exec_group,
@@ -576,3 +600,53 @@ def _cache_dwarf(go, executable, compact, sections, exec_group):
         toolchain = GO_TOOLCHAIN_LABEL,
         exec_group = exec_group,
     )
+
+def _prune_test_text(go, exe, linker, src, plan, skipped, others, common, tool_args, exec_group):
+    """Split instruction bytes from reachability for the internal test archive."""
+
+    def output(suffix):
+        return go.actions.declare_file(exe.basename + suffix, sibling = exe)
+
+    shape = output(".shape.a")
+    shape_plan = output(".shape.importcfg")
+    projected = output(".project.a")
+    final_plan = output(".project.importcfg")
+    mask = output(".dead.json")
+    unused = output(".reach.unused")
+    go.actions.run(
+        inputs = [src, plan],
+        outputs = [shape, shape_plan, final_plan],
+        mnemonic = "GoLinkShape",
+        executable = linker,
+        arguments = ["-rulesgo-shape", src.path, shape.path, plan.path, shape_plan.path, projected.path, final_plan.path],
+        toolchain = GO_TOOLCHAIN_LABEL,
+        exec_group = exec_group,
+    )
+    reach = go.actions.args()
+    reach.add("-o", mask)
+    reach.add("-graph_linker", linker)
+    reach.add("-reach_source", shape)
+    reach.add("-plan_in", shape_plan)
+    reach.add("-skipped_archives", skipped)
+    reach.add("-unused_inputs_list", unused)
+    go.actions.run(
+        inputs = depset([linker, shape, shape_plan, skipped], transitive = [others]),
+        outputs = [mask, unused],
+        unused_inputs_list = unused,
+        mnemonic = "GoLinkReach",
+        executable = go.toolchain._builder,
+        arguments = [common, reach, "--", tool_args],
+        env = go.env,
+        toolchain = GO_TOOLCHAIN_LABEL,
+        exec_group = exec_group,
+    )
+    go.actions.run(
+        inputs = [src, mask],
+        outputs = [projected],
+        mnemonic = "GoLinkProject",
+        executable = linker,
+        arguments = ["-rulesgo-project", src.path, mask.path, projected.path],
+        toolchain = GO_TOOLCHAIN_LABEL,
+        exec_group = exec_group,
+    )
+    return final_plan, projected

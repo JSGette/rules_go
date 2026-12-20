@@ -161,4 +161,5 @@ data["Replace"][str(key)] = str(pathlib.Path(sys.argv[2]) / "reach_test.go.in")
 pathlib.Path("tests.json").write_text(json.dumps(data))
 PYTHON
 GRAPH_TEST_ARCHIVE="$d/main.a" "$go" test -vet=off -count=1 -overlay="$d/tests.json" -run '^TestRulesGo(Reachability|LoadIndex|LoadReplay)$' cmd/link/internal/loader
+bash "$here/prune_smoke.sh" "$go"
 printf 'PASS\n'

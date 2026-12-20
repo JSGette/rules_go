@@ -52,6 +52,7 @@ func link(args []string) error {
 	dwarfFused := flags.Bool("dwarf_fused", false, "Compress DWARF sections inside GoLink.")
 	flags.Var(&relocFiles, "reloc_plan", "Deferred rel32 plan in shard order.")
 	flags.Var(&dwarfFiles, "dwarf_section", "Uncompressed debug section output, in dwarfNames order.")
+	reachSource := flags.String("reach_source", "", "Write a dead text mask for this shape archive instead of linking.")
 	main := flags.String("main", "", "Path to the main archive.")
 	// The main package path populates runtime/debug.BuildInfo.Path. For example,
 	// "golang.org/x/tools/cmd/stringer" identifies the executable package.
@@ -292,7 +293,19 @@ func link(args []string) error {
 	if *buildmode != "" {
 		goargs = append(goargs, "-buildmode", *buildmode)
 	}
-	goargs = append(goargs, "-o", *outFile)
+	if *reachSource != "" {
+		if *graphLinker == "" || *prelink != "" || *planIn == "" {
+			return fmt.Errorf("reachability requires a planned overlay link")
+		}
+		dir, err := os.MkdirTemp(filepath.Dir(*outFile), "reach-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(dir)
+		goargs = append(goargs, "-rulesgo-reach-source", *reachSource, "-rulesgo-reach-out", *outFile, "-o", filepath.Join(dir, "unused"))
+	} else {
+		goargs = append(goargs, "-o", *outFile)
+	}
 
 	// substitute `builder cc` for the linker with a symlink to builder called `builder-cc`.
 	// unfortunately we can't just set an environment variable to `builder cc` because
@@ -342,7 +355,7 @@ func link(args []string) error {
 			}
 		}
 		// A split link gets its content ID after all section bytes are final.
-		if contentBuildID && len(dwarfFiles) == 0 {
+		if contentBuildID && len(dwarfFiles) == 0 && *reachSource == "" {
 			if err := setContentBuildID(*outFile); err != nil {
 				return fmt.Errorf("error setting build ID: %v", err)
 			}

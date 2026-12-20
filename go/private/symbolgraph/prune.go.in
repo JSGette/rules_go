@@ -1,0 +1,199 @@
+// Compiled into cmd/link/internal/loader by the Go 1.26.10 overlay.
+package loader
+
+import (
+	"bytes"
+	"cmd/internal/archive"
+	"cmd/internal/goobj"
+	"cmd/internal/objabi"
+	"crypto/sha256"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+)
+
+var (
+	reachSource = flag.String("rulesgo-reach-source", "", "shape archive for the reachability pass")
+	reachOutput = flag.String("rulesgo-reach-out", "", "write the dead function mask and stop")
+)
+
+type textRange struct {
+	Member      int64
+	Local       uint32
+	Start, Size int
+}
+
+type textMask struct {
+	Shape      string
+	Candidates int
+	Dead       []textRange
+}
+
+func init() {
+	var err error
+	switch {
+	case len(os.Args) == 8 && os.Args[1] == "-rulesgo-shape":
+		err = shapeArchive(os.Args[2], os.Args[3], os.Args[4], os.Args[5], os.Args[6], os.Args[7])
+	case len(os.Args) == 5 && os.Args[1] == "-rulesgo-project":
+		err = projectArchive(os.Args[2], os.Args[3], os.Args[4])
+	default:
+		return
+	}
+	if err != nil {
+		log.Fatal(err)
+	}
+	os.Exit(0)
+}
+
+// Only ordinary Go package text is eligible. Keep the rest of the archive
+// byte-for-byte, including relocation targets, sizes, addends, flags, method
+// tables, references, type data, debug data and foreign members.
+func readShape(path string) ([]byte, []textRange, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	ar, err := archive.Parse(f, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	var spans []textRange
+	for _, e := range ar.Entries {
+		if e.Type != archive.EntryGoObj {
+			continue
+		}
+		obj := data[e.Obj.Offset : e.Obj.Offset+e.Obj.Size]
+		r := goobj.NewReaderFromBytes(obj, true)
+		if r == nil {
+			return nil, nil, fmt.Errorf("invalid Go object in %s", path)
+		}
+		for i := uint32(0); i < uint32(r.NSym()); i++ {
+			s := r.Sym(i)
+			if objabi.SymKind(s.Type()) != objabi.STEXT || s.Dupok() || s.IsLinkname() || s.ABIWrapper() || s.WasmExport() || s.IsPkgInit() || s.IsGoType() || s.IsItab() || s.IsDict() {
+				continue
+			}
+			off, n := int(r.DataOff(i)), r.DataSize(i)
+			if n == 0 {
+				continue
+			}
+			if off > len(obj)-n || uint32(n) != s.Siz() {
+				continue
+			}
+			span := textRange{e.Obj.Offset, i, int(e.Obj.Offset) + off, n}
+			spans = append(spans, span)
+			clear(obj[off : off+n])
+		}
+	}
+	return data, spans, nil
+}
+
+func shapeArchive(src, shape, plan, shapePlan, projected, projectedPlan string) error {
+	data, _, err := readShape(src)
+	if err != nil {
+		return err
+	}
+	cfg, err := os.ReadFile(plan)
+	if err != nil {
+		return err
+	}
+	rewrite := func(path, out string) error {
+		lines := bytes.Split(cfg, []byte("\n"))
+		for i, line := range lines {
+			if !bytes.HasPrefix(line, []byte("packagefile ")) {
+				continue
+			}
+			prefix, file, ok := bytes.Cut(line, []byte("="))
+			if ok && string(file) == src {
+				lines[i] = []byte(string(prefix) + "=" + path)
+			}
+		}
+		return os.WriteFile(out, bytes.Join(lines, []byte("\n")), 0666)
+	}
+	if err = rewrite(shape, shapePlan); err != nil {
+		return err
+	}
+	if err = rewrite(projected, projectedPlan); err != nil {
+		return err
+	}
+	return os.WriteFile(shape, data, 0666)
+}
+
+// WriteTextMask runs after the SDK's own deadcode pass. The pass looks at
+// relocations and metadata for these functions, never their instructions.
+func (l *Loader) WriteTextMask() bool {
+	if *reachOutput == "" {
+		return false
+	}
+	data, spans, err := readShape(*reachSource)
+	if err != nil {
+		log.Fatal(err)
+	}
+	mask := textMask{Shape: fmt.Sprintf("%x", sha256.Sum256(data)), Candidates: len(spans)}
+	members := map[int64][]*oReader{}
+	for _, r := range l.objs[goObjStart:] {
+		if absolute(r.loadFile) == absolute(*reachSource) {
+			members[r.loadOffset] = append(members[r.loadOffset], r)
+		}
+	}
+	for _, span := range spans {
+		matches := members[span.Member]
+		if len(matches) != 1 {
+			continue
+		}
+		r := matches[0]
+		gi := r.syms[span.Local]
+		if gi != 0 && !l.AttrReachable(gi) && l.objSyms[gi] == (objSym{r.objidx, span.Local}) {
+			mask.Dead = append(mask.Dead, span)
+		}
+	}
+	b, err := json.Marshal(mask)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err = os.WriteFile(*reachOutput, b, 0666); err != nil {
+		log.Fatal(err)
+	}
+	return true
+}
+
+func projectArchive(src, manifest, out string) error {
+	b, err := os.ReadFile(manifest)
+	if err != nil {
+		return err
+	}
+	var mask textMask
+	if err = json.Unmarshal(b, &mask); err != nil {
+		return err
+	}
+	shape, spans, err := readShape(src)
+	if err != nil {
+		return err
+	}
+	if mask.Shape != fmt.Sprintf("%x", sha256.Sum256(shape)) || mask.Candidates != len(spans) {
+		return fmt.Errorf("stale reachability mask for %s", src)
+	}
+	original, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	// Only accept an ordered subset of the current candidate ranges.
+	dead := mask.Dead
+	for _, s := range spans {
+		if len(dead) > 0 && s == dead[0] {
+			dead = dead[1:]
+			continue
+		}
+		copy(shape[s.Start:s.Start+s.Size], original[s.Start:s.Start+s.Size])
+	}
+	if len(dead) > 0 {
+		return fmt.Errorf("invalid dead function range in %s", manifest)
+	}
+	return os.WriteFile(out, shape, 0666)
+}

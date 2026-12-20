@@ -3,5 +3,6 @@ exports_files([
     "graph.go.in",
     "slots.go.in",
     "load.go.in",
+    "prune.go.in",
     "cpu_linux.go.in",
 ])
