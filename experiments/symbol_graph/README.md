@@ -7,6 +7,7 @@ See [DWARF section actions](DWARF.md) for a seed-free experiment with the Bazel 
 See [bounded DWARF blocks](BLOCKS.md) for reuse within a section.
 See [deferred text relocations](RELOCATIONS.md) for seed-free GoRelocate actions.
 See [shared standard library symbol classes](LOAD.md) for caching part of LoadSyms.
+See [replaying hashed definition effects](REPLAY.md) for reuse during symbol loading.
 
 Experimental flag `--features=go_symbol_graph`. This includes the
 [package plan](../link_plan/README.md) unless that feature is disabled.

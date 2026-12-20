@@ -7,21 +7,20 @@ from pathlib import Path
 
 from datadog import DD, ROOT, RUNNER, restore
 from dwarf import change, digest
-from load_symbols import find_index, index_info
+from load_symbols import ARTIFACT, INDEX, MODES, find_index, index_info
 
-INDEX = "GoStdlibLoadIndex"
 SAMPLER = "//pkg/trace/sampler:sampler_test"
 
 
-def run(label):
+def run(label, cache_args):
     log = ROOT / (label + ".log")
     events = ROOT / (label + ".bep")
     with log.open("w") as out:
         subprocess.run(
             [
                 str(RUNNER),
-                "load",
-                "--disk_cache=" + str(ROOT / "disk"),
+                MODES[-1],
+                *cache_args,
                 "--execution_log_json_file=" + str(ROOT / (label + ".exec.json")),
                 "--build_event_json_file=" + str(events),
             ],
@@ -40,10 +39,12 @@ def run(label):
     raise ValueError("missing sampler output")
 
 
-def probe():
+def probe(cache_args=None):
     subprocess.run(["git", "diff", "--exit-code", "HEAD"], check=True, cwd=DD)
-    (ROOT / "disk").mkdir()
-    first = run("a")
+    if cache_args is None:
+        (ROOT / "disk").mkdir()
+        cache_args = ["--disk_cache=" + str(ROOT / "disk")]
+    first = run("a", cache_args)
     # Only move the generated file from this disposable Bazel output base.
     path = find_index()
     if path.is_symlink() or not path.resolve().is_relative_to(
@@ -57,7 +58,7 @@ def probe():
     path.rename(backup)
     try:
         change("single1")
-        second = run("b")
+        second = run("b", cache_args)
     finally:
         restore()
         if not path.exists():
@@ -91,20 +92,20 @@ def read(label):
     return selected
 
 
-def verify():
+def verify(strategy="disk cache hit"):
     e = {label: read(label) for label in "ab"}
     outputs = json.loads((ROOT / "outputs.json").read_text())
     a, b = e["a"][INDEX], e["b"][INDEX]
     if (
         a["hit"]
         or not b["hit"]
-        or b["strategy"] != "disk cache hit"
+        or b["strategy"] != strategy
         or a["action"] != b["action"]
         or a["outputs"] != b["outputs"]
         or outputs["a"]["index"] != outputs["b"]["index"]
-        or b["outputs"]["stdlib.loadidx"] != outputs["b"]["index"]["digest"]
+        or b["outputs"][ARTIFACT] != outputs["b"]["index"]["digest"]
     ):
-        raise ValueError("expected an identical index returned from disk")
+        raise ValueError("expected an identical index returned from the cache")
     if (
         outputs["a"]["binary"] == outputs["b"]["binary"]
         or e["b"]["GoLink"]["hit"]

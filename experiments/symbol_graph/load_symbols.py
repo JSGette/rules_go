@@ -12,23 +12,39 @@ from datadog import DD, ROOT, RUNNER, restore
 from dwarf import change, digest
 from dwarf_blocks import grow, save
 
-MODES = ("stock", "control", "load")
+REPLAY = "--replay" in sys.argv
+MODES = ("stock", "load", "replay") if REPLAY else ("stock", "control", "load")
+INDEX = "GoStdlibLoadReplay" if REPLAY else "GoStdlibLoadIndex"
+ARTIFACT = "stdlib.replayidx" if REPLAY else "stdlib.loadidx"
 SAMPLES = ROOT / "load.jsonl"
-ACTIONS = ("GoLink", "GoLinkPlan", "GoStdlibLoadIndex", "GoGraphLinkerBuild")
+ACTIONS = (
+    "GoLink",
+    "GoLinkPlan",
+    "GoStdlibLoadIndex",
+    "GoStdlibLoadReplay",
+    "GoGraphLinkerBuild",
+)
 
 
 def index_info(data):
-    if data[:7] != b"RGLD01\n" or digest(data[:-32]) != data[-32:].hex():
+    replay = data[:7] == b"RGRP01\n"
+    valid_magic = replay or data[:7] == b"RGLD01\n"
+    if not valid_magic or digest(data[:-32]) != data[-32:].hex():
         raise ValueError("invalid index")
     keys, slots = struct.unpack_from("<II", data, 7)
     cursor = 15 + 17 * keys + 4 * slots
+    extra = {}
+    if replay:
+        events = struct.unpack_from("<I", data, cursor)[0]
+        cursor += 4 + 13 * events
+        extra["events"] = events
     archives = set()
     count = objects = 0
     while cursor < len(data) - 32:
         size = struct.unpack_from("<I", data, cursor)[0]
         archives.add(data[cursor + 4 : cursor + 4 + size])
         width = struct.unpack_from("<I", data, cursor + 12 + size)[0]
-        cursor += 16 + size + 4 * width
+        cursor += 16 + size + 4 * width + (32 if replay else 0)
         count += width
         objects += 1
     if cursor != len(data) - 32:
@@ -41,16 +57,20 @@ def index_info(data):
         "definitions": count,
         "keys": keys,
         "buckets": slots,
+        **extra,
     }
 
 
 def timings(log):
-    return {
-        name: {"ns": int(t), "setup_ns": int(setup)}
-        for name, t, setup in re.findall(
-            r"rulesgo_load (\w+_test)\.load\.json (\d+) (\d+)", log.read_text()
-        )
-    }
+    result = {}
+    pattern = r"rulesgo_load (\w+_test)\.load\.json (\d+) (\d+)(?: (\d+) (\d+))?"
+    for name, t, setup, cpu, setup_cpu in re.findall(pattern, log.read_text()):
+        result[name] = {"ns": int(t), "setup_ns": int(setup)}
+        if cpu:
+            result[name].update(cpu_ns=int(cpu), setup_cpu_ns=int(setup_cpu))
+        if REPLAY and (not cpu or int(cpu) <= 0 or not 0 <= int(setup_cpu) <= int(cpu)):
+            raise ValueError(f"invalid CPU time for {name}")
+    return result
 
 
 def metrics(bep):
@@ -111,13 +131,17 @@ def collect(mode, step, wall, bep, log):
         "timings": phase,
         "links": sorted(linked),
     }
-    if mode == "load":
-        row["index"] = index_info(find_index().read_bytes())
+    if mode in ("load", "replay"):
+        row["index"] = index_info(
+            find_index(
+                "stdlib.replayidx" if mode == "replay" else "stdlib.loadidx"
+            ).read_bytes()
+        )
     return row
 
 
-def find_index():
-    paths = list((DD / "bazel-out").glob("*/bin/external/*/stdlib_/stdlib.loadidx"))
+def find_index(name=ARTIFACT):
+    paths = list((DD / "bazel-out").glob("*/bin/external/*/stdlib_/" + name))
     if len(paths) != 1:
         raise ValueError(f"expected a single stdlib index, got {paths}")
     return paths[0]
@@ -181,16 +205,19 @@ def analyze():
     rows = {}
     times = []
     phases = []
-    indices = set()
+    indices = {m: set() for m in MODES if m in ("load", "replay")}
     for r in map(json.loads, SAMPLES.read_text().splitlines()):
         mode, step = r["mode"], r["step"]
         if (mode, step) in rows:
             raise ValueError("duplicate sample")
         rows[mode, step] = r
-        if mode == "load":
-            indices.add(r["index"]["digest"])
+        if mode in indices:
+            if ("events" in r["index"]) != (mode == "replay"):
+                raise ValueError("unexpected index format")
+            indices[mode].add(r["index"]["digest"])
         if step != "start" and any(
-            r["counts"].get(k, 0) for k in ("GoStdlibLoadIndex", "GoGraphLinkerBuild")
+            r["counts"].get(k, 0)
+            for k in ("GoStdlibLoadIndex", "GoStdlibLoadReplay", "GoGraphLinkerBuild")
         ):
             raise ValueError("unexpected rebuild")
         times.append(
@@ -200,7 +227,10 @@ def analyze():
                 "wall": r["wall"],
                 "cpu": r["cpu"].get("GoLink", 0),
                 "links": len(r["links"]),
-                "indexes": r["counts"].get("GoStdlibLoadIndex", 0),
+                "indexes": sum(
+                    r["counts"].get(k, 0)
+                    for k in ("GoStdlibLoadIndex", "GoStdlibLoadReplay")
+                ),
                 "load_ms": round(sum(v["ns"] for v in r["timings"].values()) / 1e6, 3)
                 if mode != "stock"
                 else None,
@@ -212,7 +242,11 @@ def analyze():
             }
         )
     steps = [s for m, s in rows if m == "stock"]
-    if len(steps) != 19 or len(rows) != 57 or len(indices) != 1:
+    if (
+        len(steps) != 19
+        or len(rows) != 57
+        or any(len(values) != 1 for values in indices.values())
+    ):
         raise ValueError("incomplete series or changing index")
     baseline = []
     for step in steps:
@@ -234,19 +268,27 @@ def analyze():
                 <= y["hashed"]
             ):
                 raise ValueError("invalid lookup counts")
+            if REPLAY and (
+                any(x[k] != y[k] for k in x)
+                or y["events_applied"] + y["events_reused"] != y["direct"]
+            ):
+                raise ValueError(f"replay mismatch {name} {step}")
             if step == "start":
                 baseline.append({"target": name, **y})
             if name in c["timings"] and name in b["timings"]:
-                phases.append(
-                    {
-                        "target": name,
-                        "step": step,
-                        "control_ms": round(b["timings"][name]["ns"] / 1e6, 3),
-                        "load_ms": round(c["timings"][name]["ns"] / 1e6, 3),
-                        "setup_ms": round(c["timings"][name]["setup_ns"] / 1e6, 3),
-                        **y,
-                    }
-                )
+                phase = {"target": name, "step": step}
+                labels = ("index", "replay") if REPLAY else ("control", "load")
+                for prefix, row in zip(labels, (b, c), strict=True):
+                    timing = row["timings"][name]
+                    phase[prefix + "_ms"] = round(timing["ns"] / 1e6, 3)
+                    if REPLAY:
+                        for metric in ("cpu", "setup_cpu", "setup"):
+                            phase[f"{prefix}_{metric}_ms"] = round(
+                                timing[metric + "_ns"] / 1e6, 3
+                            )
+                if not REPLAY:
+                    phase["setup_ms"] = round(c["timings"][name]["setup_ns"] / 1e6, 3)
+                phases.append({**phase, **y})
     save("times.csv", times)
     save("phases.csv", phases)
     save("symbols.csv", baseline)

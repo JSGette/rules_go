@@ -7,7 +7,7 @@ import subprocess
 from datadog import DD, ROOT, RUNNER, restore
 from dwarf import change, digest
 from dwarf_blocks import save
-from load_symbols import SAMPLES, metrics, timings
+from load_symbols import MODES, REPLAY, SAMPLES, metrics, timings
 
 
 def main():
@@ -24,7 +24,7 @@ def main():
         for i in range(1, 4):
             step = "all" + str(i)
             change(step)
-            for mode in ["load", "control"] if i % 2 else ["control", "load"]:
+            for mode in MODES[:0:-1] if i % 2 else MODES[1:]:
                 name = mode + "-" + step
                 log = dest / (name + ".log")
                 bep = dest / (name + ".bep")
@@ -78,6 +78,11 @@ def main():
                         "link_cpu": cpu["GoLink"],
                     }
                 )
+                if REPLAY:
+                    for key in ("cpu", "setup_cpu"):
+                        rows[-1]["loadsyms_" + key + "_ms"] = round(
+                            sum(v[key + "_ns"] for v in observed.values()) / 1e6, 3
+                        )
                 print(rows[-1], flush=True)
     finally:
         restore()
