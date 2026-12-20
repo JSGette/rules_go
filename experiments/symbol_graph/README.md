@@ -14,6 +14,7 @@ See [compact reachability inputs](COMPACT.md) for reusing masks after function s
 See [instruction templates](TEMPLATE.md) for caching Go prelinks across changes to live code.
 See [deferred DWARF constants](TEMPLATE_CONSTANTS.md) for reusing a prelink after changing integer values.
 See [ELF templates](TEMPLATE_ELF.md) for reusing the external linker output across code and DWARF edits.
+See [local text slots](ELF_SLOTS.md) for caching relative branches when functions grow.
 
 Experimental flag `--features=go_symbol_graph`. This includes the
 [package plan](../link_plan/README.md) unless that feature is disabled.
