@@ -63,7 +63,8 @@ class Handler(BaseHTTPRequestHandler):
                 or key in self.server.additional
                 or key == wanted
             )
-            if retain or (kind == "ac" and wanted.encode() in body):
+            actions = getattr(self.server, "wanted_actions", (wanted,))
+            if retain or (kind == "ac" and any(k.encode() in body for k in actions)):
                 self.server.entries[self.path] = body
                 self.server.trace.append(["PUT", self.path, len(body)])
         self.reply(200)
