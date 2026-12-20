@@ -7,12 +7,15 @@ import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from datadog import DD, ROOT, RUNNER, restore
+from datadog import DD, ROOT, RUNNER, edit, restore
+from dwarf import digest
 from load_http import Handler
-from prune import fixture, info
+from prune import fixture, info, real, version
 
-TARGET = "//pkg/util/sort:sort_test"
-BINARY = "sort_test"
+LOCAL = "--local-archives" in sys.argv
+TARGET = "//pkg/logs/message:message_test" if LOCAL else "//pkg/util/sort:sort_test"
+PACKAGE, BINARY = TARGET[2:].split(":")
+STEPS = ("start", "version1", "parse1") if LOCAL else ("seed", "dead1", "live1")
 
 
 def run(label, port):
@@ -32,7 +35,26 @@ def run(label, port):
     ]
     with (ROOT / (label + ".log")).open("w") as log:
         subprocess.run(args, stdout=log, stderr=subprocess.STDOUT, check=True)
-    exe = DD / "bazel-bin/pkg/util/sort/sort_test_/sort_test"
+    exe = DD / "bazel-bin" / PACKAGE / (BINARY + "_") / BINARY
+    if LOCAL:
+        files = json.loads(exe.with_name(BINARY + ".reach.json").read_bytes())
+        (dep,) = [
+            item
+            for item in files
+            if item["Active"] and item["Source"].endswith("/pkg/version/version.a")
+        ]
+
+        def sha(path):
+            return digest((DD / path).read_bytes())
+
+        return exe, {
+            "binary": digest(exe.read_bytes()),
+            "archive": sha(dep["Source"]),
+            "projected": sha(dep["Projected"]),
+            "inputs": {item["Projected"]: sha(item["Projected"]) for item in files},
+            "sources": [item["Source"] for item in files],
+        }
+
     return exe, info(exe, "prune")
 
 
@@ -49,6 +71,8 @@ def read(label):
         name = r["mnemonic"]
         if not name.startswith("GoLink") or r.get("targetLabel") != TARGET:
             continue
+        if LOCAL and name != "GoLink":
+            continue
         if name in selected:
             raise ValueError("duplicate " + name)
         selected[name] = {
@@ -59,9 +83,11 @@ def read(label):
                 Path(o["path"]).name: o["digest"]["hash"] for o in r["actualOutputs"]
             },
             "archive_inputs": {
-                Path(o["path"]).name: o["digest"]["hash"]
+                (o["path"] if LOCAL else Path(o["path"]).name): o["digest"]["hash"]
                 for o in r["inputs"]
-                if o["path"].endswith((".internal.a", ".project.a", ".shape.a"))
+                if o["path"].endswith(
+                    ".a" if LOCAL else (".internal.a", ".project.a", ".shape.a")
+                )
             },
         }
     return selected
@@ -77,7 +103,7 @@ def reference():
 
 def probe():
     subprocess.run(["git", "diff", "--exit-code", "HEAD"], check=True, cwd=DD)
-    wanted = reference()["seed"]
+    wanted = reference()[STEPS[0]]
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.entries = {}
         server.trace = []
@@ -86,7 +112,8 @@ def probe():
         thread.start()
         outputs = {}
         try:
-            fixture(subset="TestInsertionSort")
+            if not LOCAL:
+                fixture(subset="TestInsertionSort")
             exe, outputs["seed"] = run("seed", server.server_port)
             if outputs["seed"]["binary"] != wanted:
                 raise ValueError("wrong binary before edit")
@@ -100,12 +127,19 @@ def probe():
             exe = exe.resolve()
             exe.rename(backup)
             try:
-                fixture(b=202, subset="TestInsertionSort")
+                if LOCAL:
+                    real("version1")
+                else:
+                    fixture(b=202, subset="TestInsertionSort")
                 _, outputs["dead"] = run("dead", server.server_port)
             finally:
                 if not exe.exists():
                     backup.rename(exe)
-            fixture(a=102, b=202, subset="TestInsertionSort")
+            if LOCAL:
+                old = "major, _ := strconv.ParseInt(parts[0], 10, 64)"
+                edit(version, old, old.replace("10", "11"))
+            else:
+                fixture(a=102, b=202, subset="TestInsertionSort")
             _, outputs["live"] = run("live", server.server_port)
         finally:
             restore()
@@ -124,12 +158,20 @@ def verify():
         raise ValueError("unexpected GoLink cache behavior")
     if a["action"] != b["action"] or c["action"] == b["action"]:
         raise ValueError("wrong action keys")
-    for step, ref in (("seed", "seed"), ("dead", "dead1"), ("live", "live1")):
+    for step, ref in zip(("seed", "dead", "live"), STEPS):
         row = rows[step]
         link = events[step]["GoLink"]
         if link["outputs"][BINARY] != row["binary"] or row["binary"] != refs[ref]:
             raise ValueError("different binary " + step)
-        if link["archive_inputs"] != {BINARY + ".project.a": row["projected"]}:
+        if LOCAL:
+            inputs = link["archive_inputs"]
+            if set(inputs).intersection(row["sources"]) or any(
+                inputs.get(k) != v for k, v in row["inputs"].items()
+            ):
+                raise ValueError("unexpected local archive inputs")
+            # Retain only projected archive paths in the exported evidence.
+            link["archive_inputs"] = {k: inputs[k] for k in row["inputs"]}
+        elif link["archive_inputs"] != {BINARY + ".project.a": row["projected"]}:
             raise ValueError("wrong final inputs " + step)
     if (
         rows["seed"]["archive"] == rows["dead"]["archive"]
@@ -138,7 +180,7 @@ def verify():
     ):
         raise ValueError("invalid projection")
     trace = json.loads((ROOT / "http.json").read_text())
-    for key in ("/ac/" + a["action"], "/cas/" + refs["seed"]):
+    for key in ("/ac/" + a["action"], "/cas/" + refs[STEPS[0]]):
         sizes = {method: size for method, path, size in trace if path == key}
         if sizes["PUT"] != sizes["GET"]:
             raise ValueError("HTTP mismatch")

@@ -16,6 +16,7 @@ ACTIONS = (
     "GoLinkPlan",
     "GoGraphLinkerBuild",
     "GoLinkShape",
+    "GoLinkMap",
     "GoLinkReach",
     "GoLinkProject",
     "GoLink",
@@ -138,7 +139,7 @@ def collect(mode, step, wall, bep, base=DD):
     }
 
 
-def run(mode, step):
+def run(mode, step, samples=SAMPLES):
     dest = ROOT / mode
     dest.mkdir(exist_ok=True)
     bep = dest / (step + ".bep")
@@ -153,7 +154,7 @@ def run(mode, step):
         wall = round(time.monotonic() - begin, 4)
     row = collect(mode, step, wall, bep)
     print(mode, step, wall, row["counts"], flush=True)
-    with SAMPLES.open("a") as out:
+    with samples.open("a") as out:
         print(json.dumps(row, sort_keys=True), file=out)
     return row
 
