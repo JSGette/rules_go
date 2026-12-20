@@ -52,6 +52,7 @@ func link(args []string) error {
 	dwarfFused := flags.Bool("dwarf_fused", false, "Compress DWARF sections inside GoLink.")
 	flags.Var(&relocFiles, "reloc_plan", "Deferred rel32 plan in shard order.")
 	flags.Var(&dwarfFiles, "dwarf_section", "Uncompressed debug section output, in dwarfNames order.")
+	templateSlots := flags.Bool("template_slots", false, "Reserve space within the test archive.")
 	templateDwarf := flags.Bool("template_dwarf", false, "Defer DWARF integer constant values.")
 	template := flags.String("template_archive", "", "Archive with deferred instruction bytes.")
 	layout := flags.String("template_layout", "", "Placement map for live instruction bytes.")
@@ -96,18 +97,25 @@ func link(args []string) error {
 		return err
 	}
 	deferred := len(relocFiles) > 0
-	if deferred && (len(relocFiles) != relocShards || *prelink == "" || *planIn == "" || *graphLinker == "" || len(nativeObjects) != 0) {
+	shards := relocShards
+	if *templateSlots {
+		if !*templateDwarf {
+			return fmt.Errorf("local slots require a DWARF template")
+		}
+		shards = localRelocShards
+	}
+	if deferred && (len(relocFiles) != shards || *prelink == "" || *planIn == "" || *graphLinker == "" || len(nativeObjects) != 0) {
 		return fmt.Errorf("deferred relocations require a planned external link")
 	}
 	if *templateDwarf || *template != "" || *layout != "" {
-		if *template == "" || *layout == "" || *graphLinker == "" || *planIn == "" || *prelink == "" || len(nativeObjects) != 0 || deferred {
+		if *template == "" || *layout == "" || *graphLinker == "" || *planIn == "" || *prelink == "" || len(nativeObjects) != 0 || (deferred && !*templateSlots) {
 			return fmt.Errorf("instruction template requires a planned external link")
 		}
 	}
 	if *graphLinker != "" {
 		for _, arg := range toolArgs {
 			switch strings.SplitN(strings.TrimLeft(arg, "-"), "=", 2)[0] {
-			case "rulesgo-relocs", "rulesgo-template", "rulesgo-layout", "rulesgo-template-dwarf":
+			case "rulesgo-local-slots", "rulesgo-relocs", "rulesgo-template", "rulesgo-layout", "rulesgo-template-dwarf":
 				return fmt.Errorf("reserved relocation flag %q", arg)
 			}
 		}
@@ -251,6 +259,9 @@ func link(args []string) error {
 		goargs = []string{abs(*graphLinker)}
 		if *template != "" {
 			goargs = append(goargs, "-rulesgo-template="+*template, "-rulesgo-layout="+*layout)
+			if *templateSlots {
+				goargs = append(goargs, "-rulesgo-local-slots")
+			}
 			if *templateDwarf {
 				goargs = append(goargs, "-rulesgo-template-dwarf")
 			}
@@ -358,7 +369,9 @@ func link(args []string) error {
 	}
 	if *prelink != "" {
 		version := 1
-		if deferred {
+		if deferred && *templateSlots {
+			version = 5
+		} else if deferred {
 			version = 2
 		} else if *templateDwarf {
 			version = 4

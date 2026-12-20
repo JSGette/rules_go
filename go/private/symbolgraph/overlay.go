@@ -93,8 +93,9 @@ func main() {
                 o = ldr.SymValue(rs)`,
 		"big := false\n\tfor _, s := range ctxt.Textp {", `big := false
  var prevText loader.Sym
+ if *localSlots { localText=ctxt.loader.TemplateOwners(ctxt.Textp) }
  for _, s := range ctxt.Textp {
-  if *slotLayout { va=reserveText(ctxt,s,prevText,va); prevText=s }`,
+  if *slotLayout || *localSlots { va=reserveText(ctxt,s,prevText,va); prevText=s }`,
 		"st.relocsym(s, P)\n\t\tif ldr.IsGeneratedSym(s)", `if textReuse!=nil && ldr.SymType(s)==sym.STEXT {
    textReuse.relocate(st,s,P)
   } else {st.relocsym(s,P)}

@@ -175,3 +175,26 @@ func fillTemplate(src, path, output string) error {
 	}
 	return os.WriteFile(output, out, 0666)
 }
+
+// Use the defining archive, even for wrappers and symbols with aliases.
+// Symbol names or import path prefixes would misclassify duplicates.
+func (l *Loader) TemplateOwners(text []Sym) map[Sym]bool {
+	if *templateSource == "" || !*templateDwarf {
+		log.Fatal("local slots require the DWARF template archive")
+	}
+	path := absolute(*templateSource)
+	members := make(map[*oReader]bool)
+	for _, r := range l.objs[goObjStart:] {
+		if r.loadFile != "" && absolute(r.loadFile) == path {
+			members[r] = true
+		}
+	}
+	owners := make(map[Sym]bool)
+	for _, s := range text {
+		r, _ := l.toLocal(s)
+		if members[r] {
+			owners[s] = true
+		}
+	}
+	return owners
+}

@@ -517,7 +517,7 @@ func hostlink(args []string) error {
 	deferred := *fill == "" && plan.Version == 2 && len(patches) == relocShards && plan.SDK == "go1.26.10"
 	valid := (plan.Version == 4) == (*dwarfPatch != "") && (ordinary || deferred || template)
 	if *elfLayout != "" {
-		valid = plan.Version == 4 && plan.SDK == "go1.26.10" && plan.ContentBuildID && *dwarfPatch == "" && *fill == "" && len(patches) == 0
+		valid = (plan.Version == 4 || plan.Version == 5) && plan.SDK == "go1.26.10" && plan.ContentBuildID && *dwarfPatch == "" && *fill == "" && len(patches) == 0
 	}
 	if !valid || plan.NativeInsertIndex < 0 || plan.NativeInsertIndex > len(plan.Args) {
 		return fmt.Errorf("unsupported or invalid prelink recipe")
@@ -588,7 +588,7 @@ func hostlink(args []string) error {
 		return err
 	}
 	if *elfLayout != "" {
-		return recordHostLayout(*output, filepath.Join(*tree, "go.o"), mapPath, *elfLayout)
+		return recordHostLayout(*output, filepath.Join(*tree, "go.o"), mapPath, *elfLayout, plan.Version == 5)
 	}
 	if err := finalizePrelinkELF(*output); err != nil {
 		return fmt.Errorf("finalizing prelink executable: %w", err)

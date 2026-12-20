@@ -141,7 +141,9 @@ def emit_link(
         not go.mode.pure and not go.mode.strip and not go.static_link and
         not any([opt.startswith("-compressdwarf") or opt.startswith("--compressdwarf") or opt in ["-w", "-s"] for opt in gc_linkopts])
     )
-    elf_template = "go_link_elf" in go._ctx.features and "go_link_elf" not in go._ctx.disabled_features
+    local_relocs = "go_link_elf_slots" in go._ctx.features and "go_link_elf_slots" not in go._ctx.disabled_features
+    local_slots = local_relocs or ("go_link_elf_pad" in go._ctx.features and "go_link_elf_pad" not in go._ctx.disabled_features)
+    elf_template = local_slots or ("go_link_elf" in go._ctx.features and "go_link_elf" not in go._ctx.disabled_features)
     template_dwarf = (
         (elf_template or ("go_link_template_dwarf" in go._ctx.features and "go_link_template_dwarf" not in go._ctx.disabled_features)) and
         not go.mode.strip and not any([opt in ["-w", "-s"] for opt in gc_linkopts])
@@ -159,6 +161,8 @@ def emit_link(
         not go.coverage_enabled and not go.static_link and not split_link
     )
     template = template and external_plan
+    local_slots = local_slots and template and template_dwarf
+    local_relocs = local_relocs and local_slots
     relocs = relocs and external_plan
     if template and relocs:
         fail("go_link_template and go_link_relocs cannot be combined")
@@ -446,10 +450,12 @@ def emit_link(
             extra_inputs.append(graph_linker)
             builder_args.add("-graph_linker", graph_linker)
             builder_args.add("-prelink", prelink.path)
-        if relocs:
+        if local_slots:
+            builder_args.add("-template_slots")
+        if relocs or local_relocs:
             if slots:
                 tool_args.add("-rulesgo-slots")
-            for i in range(12):
+            for i in range(2 if local_relocs else 12):
                 recipe = go.actions.declare_file(executable.basename + ".reloc" + str(i), sibling = executable)
                 builder_args.add("-reloc_plan", recipe)
                 outputs.append(recipe)
@@ -566,7 +572,10 @@ def emit_link(
         host_args.add("-prelink", prelink.path)
         host_outputs = [executable]
         if elf_template and dwarf_patch:
-            host_outputs = _elf_template(go, executable, fill, dwarf_patch, host_args, exec_group)
+            host_outputs = _elf_template(go, executable, fill, dwarf_patch, host_args, exec_group, patches)
+
+            # The checked displacement writes belong to GoElfFinalize only.
+            patches = []
         else:
             host_args.add("-o", executable)
             host_args.add_all(patches, before_each = "-reloc_patch")
@@ -816,7 +825,7 @@ def _template_text(go, exe, linker, src, plan, exec_group, template_dwarf):
     )
     return mapped, shape, layout, fill, dwarf_patch
 
-def _elf_template(go, exe, instructions, constants, host_args, exec_group):
+def _elf_template(go, exe, instructions, constants, host_args, exec_group, patches):
     """Keep both changing payloads out of the system linker action."""
 
     def output(suffix):
@@ -839,11 +848,11 @@ def _elf_template(go, exe, instructions, constants, host_args, exec_group):
         exec_group = exec_group,
     )
     go.actions.run(
-        inputs = [binary, layout, instructions, debug],
+        inputs = [binary, layout, instructions, debug] + patches,
         outputs = [exe],
         mnemonic = "GoElfFinalize",
         executable = go.toolchain._builder,
-        arguments = ["elffinalize", binary.path, layout.path, instructions.path, debug.path, exe.path],
+        arguments = ["elffinalize", binary.path, layout.path, instructions.path, debug.path, exe.path] + [p.path for p in patches],
         toolchain = GO_TOOLCHAIN_LABEL,
         exec_group = exec_group,
     )

@@ -351,6 +351,21 @@ func TestApplyInstructions(t *testing.T) {
 		}
 		return b
 	}
+	// The zero displacement spans two bytes of the ownership bitmap.
+	// None of its four bytes may be claimed by an instruction patch.
+	rel := []byte("RGP1\x00\x00\x00\x00\x06\x00\x00\x00\x00\x00\x00\x00")
+	buf, touched := make([]byte, 12), make([]byte, 2)
+	if err := applyRel32(buf, rel, 0, touched); err != nil {
+		t.Fatal(err)
+	}
+	for i := uint32(6); i < 10; i++ {
+		if err := fillInstructions(buf, patch(record(i, 1)), touched); err == nil {
+			t.Errorf("accepted overlapping instruction at %d", i)
+		}
+	}
+	if err := fillInstructions(buf, patch(record(5, 1), record(10, 2)), touched); err != nil {
+		t.Fatalf("rejected adjacent instruction writes: %v", err)
+	}
 	text := []byte{0, 0, 42, 0}
 	valid := patch(record(0, 7, 8), record(3, 9))
 	if err := applyInstructions(text, valid); err != nil || !reflect.DeepEqual(text, []byte{7, 8, 42, 9}) {

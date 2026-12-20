@@ -15,6 +15,8 @@ import (
 )
 
 var (
+	localSlots = flag.Bool("rulesgo-local-slots", false, "reserve text space only in the template archive")
+	localText  map[loader.Sym]bool
 	slotLayout = flag.Bool("rulesgo-slots", false, "reserve space between Go text symbols")
 	seedIn     = flag.String("rulesgo-seed", "", "trusted relocated text from an earlier link")
 	seedOut    = flag.String("rulesgo-save", "", "save relocated text")
@@ -43,6 +45,17 @@ func reserveText(ctxt *Link, s loader.Sym, prev loader.Sym, va uint64) uint64 {
 	if l.SymType(s) != sym.STEXT || l.AttrSubSymbol(s) || l.SymUnit(s) == nil || prev == 0 {
 		return va
 	}
+	if *localSlots {
+		if !localText[prev] {
+			return va
+		}
+		// Keep small body edits inside a 128-byte bucket. Bound the
+		// effect of crossing a bucket at the end of each local run.
+		if localText[s] {
+			return (va + 127) &^ 127
+		}
+		return (va + 4095) &^ 4095
+	}
 	if l.SymUnit(s) != l.SymUnit(prev) {
 		return (va + 512 + 2047) &^ 2047
 	}
@@ -50,7 +63,7 @@ func reserveText(ctxt *Link, s loader.Sym, prev loader.Sym, va uint64) uint64 {
 }
 
 func initTextCache(ctxt *Link) {
-	if !*slotLayout && *seedIn == "" && *seedOut == "" && *slotStats == "" {
+	if !*localSlots && !*slotLayout && *seedIn == "" && *seedOut == "" && *slotStats == "" {
 		return
 	}
 	if !ctxt.IsAMD64() || !ctxt.IsLinux() || !ctxt.IsExe() || ctxt.DynlinkingGo() || *flagRandLayout != 0 || *FlagDebugTextSize != 0 || *FlagDebugTramp != 0 {
@@ -254,19 +267,27 @@ func init() {
 	})
 }
 
-var relocPlans map[loader.Sym]*[]byte
+type rel32Plan struct {
+	ordinary, local []byte
+}
+
+var relocPlans map[loader.Sym]*rel32Plan
 
 func initRel32(ctxt *Link) {
 	if len(relocFiles) == 0 {
 		return
 	}
-	if len(relocFiles) != 12 || !ctxt.IsExternal() || !ctxt.IsLinux() || !ctxt.IsAMD64() || !ctxt.IsExe() || ctxt.DynlinkingGo() || textReuse != nil || *flagRandLayout != 0 || *FlagDebugTextSize != 0 || *FlagDebugTramp != 0 {
+	shards := 12
+	if *localSlots {
+		shards = 2
+	}
+	if len(relocFiles) != shards || !ctxt.IsExternal() || !ctxt.IsLinux() || !ctxt.IsAMD64() || !ctxt.IsExe() || ctxt.DynlinkingGo() || textReuse != nil || *flagRandLayout != 0 || *FlagDebugTextSize != 0 || *FlagDebugTramp != 0 {
 		Exitf("rules_go: deferred relocations require a normal external linux/amd64 executable")
 	}
 	// writeBlock owns disjoint symbols. Keep the map read-only after init.
 	l := ctxt.loader
-	relocPlans = make(map[loader.Sym]*[]byte, len(ctxt.Textp))
-	plans := make([][]byte, len(ctxt.Textp))
+	relocPlans = make(map[loader.Sym]*rel32Plan, len(ctxt.Textp))
+	plans := make([]rel32Plan, len(ctxt.Textp))
 	for i, s := range ctxt.Textp {
 		if l.SymType(s) != sym.STEXT || l.IsGeneratedSym(s) || l.OuterSym(s) != 0 || l.SymSect(s) == nil || l.SymSect(s).Name != ".text" {
 			continue
@@ -293,9 +314,13 @@ func initRel32(ctxt *Link) {
 
 // Called after the SDK's checks and its external relocation cases.
 func deferRel32(l *loader.Loader, s, t loader.Sym, off int32, add int64) bool {
-	p := relocPlans[s]
-	if p == nil || l.SymSect(s) != l.SymSect(t) {
+	plan := relocPlans[s]
+	if plan == nil || l.SymSect(s) != l.SymSect(t) {
 		return false
+	}
+	p := &plan.ordinary
+	if *localSlots && (localText[s] || localText[t]) {
+		p = &plan.local
 	}
 	base := int64(l.SymSect(s).Vaddr)
 	at := l.SymValue(s) - base + int64(off)
@@ -312,6 +337,19 @@ func deferRel32(l *loader.Loader, s, t loader.Sym, off int32, add int64) bool {
 
 func finishRel32(ctxt *Link) {
 	if relocPlans == nil {
+		return
+	}
+	if *localSlots {
+		// Preserve site order in each plan. An edit within the test
+		// package should only invalidate references touching its text.
+		var groups [2][]byte
+		for _, s := range ctxt.Textp {
+			if p := relocPlans[s]; p != nil {
+				groups[0] = append(groups[0], p.ordinary...)
+				groups[1] = append(groups[1], p.local...)
+			}
+		}
+		writeRel32(groups[:])
 		return
 	}
 	const n = 12
@@ -335,12 +373,16 @@ func finishRel32(ctxt *Link) {
 		if p == nil {
 			continue
 		}
-		for b := *p; len(b) > 0; b = b[16:] {
+		for b := p.ordinary; len(b) > 0; b = b[16:] {
 			at, dest := binary.LittleEndian.Uint32(b), binary.LittleEndian.Uint32(b[4:])
 			i := min(n-1, uint64(max(at, dest))/width)
 			parts[i] = append(parts[i], b[:16]...)
 		}
 	}
+	writeRel32(parts[:])
+}
+
+func writeRel32(parts [][]byte) {
 	for i, b := range parts {
 		header := binary.LittleEndian.AppendUint32([]byte("RGR1"), uint32(i))
 		if err := os.WriteFile(relocFiles[i], append(header, b...), 0666); err != nil {

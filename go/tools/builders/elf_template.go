@@ -21,7 +21,13 @@ import (
 // Section-relative contributions of go.o to the final executable.
 // Paths and the full host linker map must never enter the action outputs.
 type hostExtent struct{ Start, Size uint64 }
-type hostLayout struct{ Text, Info hostExtent }
+
+const localRelocShards = 2
+
+type hostLayout struct {
+	Text, Info hostExtent
+	Relocated  bool `json:",omitempty"`
+}
 
 func (e hostExtent) slice(data []byte) ([]byte, error) {
 	if e.Size == 0 || e.Start > uint64(len(data)) || e.Size > uint64(len(data))-e.Start {
@@ -111,7 +117,7 @@ func hostID(data []byte, verify bool) error {
 	return nil
 }
 
-func recordHostLayout(path, object, mapPath, output string) error {
+func recordHostLayout(path, object, mapPath, output string, deferred bool) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -139,6 +145,7 @@ func recordHostLayout(path, object, mapPath, output string) error {
 	if sec := f.Section(".debug_info"); sec.Flags != elf.SHF_COMPRESSED || sec.Addralign != 1 {
 		return fmt.Errorf("expected compressed .debug_info with unit alignment")
 	}
+	layout.Relocated = deferred
 	b, err := json.Marshal(layout)
 	if err != nil {
 		return err
@@ -277,7 +284,7 @@ func repackInfo(data, part []byte) ([]byte, error) {
 }
 
 func elfFinalize(args []string) error {
-	if len(args) != 5 {
+	if len(args) != 5 && len(args) != 5+localRelocShards {
 		return fmt.Errorf("elffinalize requires ELF, layout, instructions, debug section, output")
 	}
 	var layout hostLayout
@@ -308,7 +315,24 @@ func elfFinalize(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err = applyInstructions(text, patch); err != nil {
+	if layout.Relocated != (len(args) > 5) {
+		return fmt.Errorf("incorrect number of deferred ELF relocation patches")
+	}
+	if layout.Relocated {
+		touched := make([]byte, (len(text)+7)/8)
+		for i, path := range args[5:] {
+			p, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			if err = applyRel32(text, p, i, touched); err != nil {
+				return err
+			}
+		}
+		if err = fillInstructions(text, patch, touched); err != nil {
+			return err
+		}
+	} else if err = applyInstructions(text, patch); err != nil {
 		return err
 	}
 	part, err := os.ReadFile(args[3])

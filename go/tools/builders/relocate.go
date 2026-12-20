@@ -136,6 +136,12 @@ func patchGoObject(input, output string, patches []string, fill, dwarfPatch stri
 // RGT1 records are sorted by go.o .text offset. Only zero holes can be
 // filled. The SDK has already written all relocation fields.
 func applyInstructions(text, b []byte) error {
+	return fillInstructions(text, b, nil)
+}
+
+// Even a zero displacement occupies four bytes. Do not rely on its value
+// to detect an instruction patch overlapping a deferred relocation.
+func fillInstructions(text, b, touched []byte) error {
 	if len(b) < 4 || string(b[:4]) != "RGT1" {
 		return fmt.Errorf("invalid instruction patch")
 	}
@@ -150,7 +156,11 @@ func applyInstructions(text, b []byte) error {
 			return fmt.Errorf("invalid instruction span at %#x", off)
 		}
 		next = off + n
-		for _, v := range text[off:next] {
+		for i, v := range text[off:next] {
+			pos := off + uint64(i)
+			if touched != nil && touched[pos/8]&(1<<(pos%8)) != 0 {
+				return fmt.Errorf("instruction patch overlaps relocation at %#x", pos)
+			}
 			if v != 0 {
 				return fmt.Errorf("nonzero instruction template at %#x", off)
 			}
