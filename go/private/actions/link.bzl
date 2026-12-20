@@ -122,13 +122,19 @@ def emit_link(
     # only ordinary Linux links. Split cgo has its own native object plan.
     graph_linker = getattr(go.toolchain, "_symbol_linker", None)
     reach = "go_link_reachability" in go._ctx.features and "go_link_reachability" not in go._ctx.disabled_features
+    slots = "go_link_slots" in go._ctx.features and "go_link_slots" not in go._ctx.disabled_features
+    fragments = (
+        (slots or "go_link_fragments" in go._ctx.features) and
+        "go_link_fragments" not in go._ctx.disabled_features and
+        graph_linker != None and go.mode.goarch == "amd64"
+    )
     graph_link = (
         (reach or "go_symbol_graph" in go._ctx.features) and
         "go_symbol_graph" not in go._ctx.disabled_features and
         graph_linker != None and go.mode.goarch == "amd64"
     )
     plan_link = (
-        (graph_link or "go_link_plan" in go._ctx.features) and
+        (graph_link or fragments or "go_link_plan" in go._ctx.features) and
         "go_link_plan" not in go._ctx.disabled_features and
         go.sdk.goos == "linux" and go.mode.goos == "linux" and
         go.mode.linkmode == LINKMODE_NORMAL and
@@ -336,6 +342,23 @@ def emit_link(
             exec_group = exec_group,
         )
         extra_inputs = [plan, skipped]
+        if fragments:
+            stats = go.actions.declare_file(executable.basename + ".text-stats.json", sibling = executable)
+            outputs.append(stats)
+            tool_args.add("-rulesgo-slot-stats", stats)
+            if slots:
+                tool_args.add("-rulesgo-slots")
+            seed = getattr(go._ctx.file, "link_seed", None)
+            if seed:
+                extra_inputs.append(seed)
+                tool_args.add("-rulesgo-seed", seed)
+            if "go_link_save" in go._ctx.features and "go_link_save" not in go._ctx.disabled_features:
+                saved = go.actions.declare_file(executable.basename + ".rgpc", sibling = executable)
+                outputs.append(saved)
+                tool_args.add("-rulesgo-save", saved)
+            if not graph_link:
+                extra_inputs.append(graph_linker)
+                builder_args.add("-graph_linker", graph_linker)
         if graph_link:
             graphs = depset([d._symbol_graph for d in all_archive_data.to_list() if getattr(d, "_symbol_graph", None)])
             manifest = go.actions.declare_file(executable.basename + ".graphs", sibling = executable)

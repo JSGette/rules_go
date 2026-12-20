@@ -58,6 +58,29 @@ grep -E '"ResolvedSlots":[1-9]' stats.json
 ./graphlink -dumpdep -rulesgo-graphs manifest -o cached -importcfg cfg main.a >cached.deps
 cmp stock.deps cached.deps
 cmp stock cached
+# Exercise actual replay with both layouts. Seeds are trusted code inputs.
+textlink(){
+ ./graphlink -o replay -importcfg cfg "$@" main.a
+}
+textlink -rulesgo-save dense.rgpc
+cmp stock replay
+textlink -rulesgo-slots -rulesgo-save first.rgpc
+cp replay padded
+textlink -rulesgo-slots -rulesgo-save second.rgpc -rulesgo-seed first.rgpc -rulesgo-slot-stats text.json
+cmp first.rgpc second.rgpc
+cmp padded replay
+test "$(./replay)" = '42 graph'
+python3 - <<'PYTHON'
+import json
+s = json.load(open('text.json'))
+assert s['Hits'] == s['Eligible'] > 0
+assert s['Relocs'] >= s['ReusedRelocs'] == s['EligibleRelocs'] > 0
+assert s['ForwardedHits'] == 0
+PYTHON
+cp first.rgpc corrupt.rgpc
+printf x >>corrupt.rgpc
+if textlink -rulesgo-seed corrupt.rgpc 2> error; then echo 'corrupt seed accepted' >&2; exit 1; fi
+grep -q 'seed checksum mismatch' error
 sed -i 's/2:41/2:42/' main.go
 compile
 if link 2> error; then echo 'stale graph accepted' >&2; exit 1; fi
@@ -67,6 +90,22 @@ link
 test "$(./cached)" = '43 graph'
 "$go" tool link -o stock -importcfg cfg main.a
 cmp stock cached
+textlink -rulesgo-seed dense.rgpc
+cmp stock replay
+# Grow a function and insert a new callee. Check the original seed is
+# still safe to consume and no layout change invalidates the whole cache.
+sed -i 's/func main(){/\/\/go:noinline\nfunc show(){fmt.Println("new")}\nfunc main(){show();/' main.go
+compile
+textlink -rulesgo-slots -rulesgo-save reference.rgpc
+cp replay reference
+textlink -rulesgo-slots -rulesgo-seed first.rgpc -rulesgo-save updated.rgpc -rulesgo-slot-stats text.json
+cmp reference replay
+cmp reference.rgpc updated.rgpc
+grep -Eq '"Hits":[1-9]' text.json
+test "$(./replay)" = $'new\n43 graph'
+"$go" tool link -o stock -importcfg cfg main.a
+textlink -rulesgo-seed first.rgpc
+cmp stock replay
 python3 - "$root" "$here" <<'PYTHON'
 import json, pathlib, sys
 data = json.loads(pathlib.Path("overlay.json").read_text())

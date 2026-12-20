@@ -332,6 +332,10 @@ def _go_binary_kwargs(go_cc_aspects = []):
                 Subject to ["Make variable"] substitution and [Bourne shell tokenization].
                 """,
             ),
+            "link_seed": attr.label(
+                allow_single_file = [".rgpc"],
+                doc = "Trusted prior GoLink text fragments for the experimental go_link_fragments or go_link_slots feature.",
+            ),
             "gc_linkopts": attr.string_list(
                 doc = """List of flags to add to the Go link command when using the gc compiler.
                 Subject to ["Make variable"] substitution and [Bourne shell tokenization].

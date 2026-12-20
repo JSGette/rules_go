@@ -1,0 +1,244 @@
+// Compiled into cmd/link/internal/ld via overlay.go, Go 1.26.10 only.
+package ld
+
+import (
+	"bytes"
+	"cmd/internal/objabi"
+	"cmd/link/internal/loader"
+	"cmd/link/internal/sym"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
+	"flag"
+	"os"
+	"sync/atomic"
+)
+
+var (
+	slotLayout = flag.Bool("rulesgo-slots", false, "reserve space between Go text symbols")
+	seedIn     = flag.String("rulesgo-seed", "", "trusted relocated text from an earlier link")
+	seedOut    = flag.String("rulesgo-save", "", "save relocated text")
+	slotStats  = flag.String("rulesgo-slot-stats", "", "write text reuse counters")
+)
+
+const seedMagic = "RGPC01\n"
+
+type fragmentKey [sha256.Size]byte
+type fragment struct {
+	key                                fragmentKey
+	data                               []byte
+	count, eligible, reused, forwarded int
+}
+type textCache struct {
+	prior   map[fragmentKey][]byte
+	records map[loader.Sym]*fragment
+}
+
+var textReuse *textCache
+
+// Keep the original text order, including runtime and FIPS markers. Real
+// symbol sizes stay unchanged. writeBlock fills holes with the SDK's pad.
+func reserveText(ctxt *Link, s loader.Sym, prev loader.Sym, va uint64) uint64 {
+	l := ctxt.loader
+	if l.SymType(s) != sym.STEXT || l.AttrSubSymbol(s) || l.SymUnit(s) == nil || prev == 0 {
+		return va
+	}
+	if l.SymUnit(s) != l.SymUnit(prev) {
+		return (va + 512 + 2047) &^ 2047
+	}
+	return (va + 63) &^ 63
+}
+
+func initTextCache(ctxt *Link) {
+	if !*slotLayout && *seedIn == "" && *seedOut == "" && *slotStats == "" {
+		return
+	}
+	if !ctxt.IsAMD64() || !ctxt.IsLinux() || !ctxt.IsExe() || ctxt.DynlinkingGo() || *flagRandLayout != 0 || *FlagDebugTextSize != 0 || *FlagDebugTramp != 0 {
+		Exitf("rules_go: text reuse requires normal linux/amd64 executable layout")
+	}
+	if *seedIn == "" && *seedOut == "" && *slotStats == "" {
+		return
+	}
+	c := &textCache{records: make(map[loader.Sym]*fragment, len(ctxt.Textp))}
+	records := make([]fragment, len(ctxt.Textp))
+	for i, s := range ctxt.Textp {
+		c.records[s] = &records[i]
+	}
+	if *seedIn != "" {
+		b, err := os.ReadFile(*seedIn)
+		if err != nil {
+			Exitf("read seed: %v", err)
+		}
+		if len(b) < len(seedMagic)+sha256.Size || !bytes.HasPrefix(b, []byte(seedMagic)) {
+			Exitf("invalid seed header")
+		}
+		end := len(b) - sha256.Size
+		sum := sha256.Sum256(b[:end])
+		if !bytes.Equal(b[end:], sum[:]) {
+			Exitf("seed checksum mismatch")
+		}
+		c.prior = make(map[fragmentKey][]byte)
+		for b = b[len(seedMagic):end]; len(b) > 0; {
+			if len(b) < sha256.Size+4 {
+				Exitf("truncated seed record")
+			}
+			k := fragmentKey(b)
+			n := int(binary.LittleEndian.Uint32(b[sha256.Size:]))
+			b = b[sha256.Size+4:]
+			if n <= 0 || n > len(b) {
+				Exitf("bad seed length")
+			}
+			c.prior[k] = b[:n]
+			b = b[n:]
+		}
+	}
+	textReuse = c
+}
+
+// Each writeBlock owns disjoint symbols. Retain views into the output
+// mapping only until asmb joins its writers. No global lock on the hit path.
+func (c *textCache) relocate(st *relocSymState, s loader.Sym, p []byte) {
+	l := st.ldr
+	f := c.records[s]
+	if f == nil {
+		st.relocsym(s, p)
+		return
+	}
+	rr := l.Relocs(s)
+	if rr.Count() == 0 {
+		return
+	}
+	for i := 0; i < rr.Count(); i++ {
+		if rr.At(i).Siz() != 0 {
+			f.count++
+		}
+	}
+	if f.count == 0 {
+		st.relocsym(s, p)
+		return
+	}
+	if l.IsGeneratedSym(s) || l.SymSect(s) == nil || l.OuterSym(s) != 0 {
+		st.relocsym(s, p)
+		return
+	}
+	// For a fixed input length hash the original instructions, then fixed-size
+	// records in relocation order. Only pure, validated rel32 writes qualify.
+	// Other sections of external ELF links get a zero placeholder and still
+	// need their original relocation table in asmb2.
+	h := sha256.New()
+	var buf [24]byte
+	le := binary.LittleEndian
+	le.PutUint64(buf[:], uint64(len(p)))
+	h.Write(buf[:8])
+	h.Write(p)
+	var external uint32
+	for i := 0; i < rr.Count(); i++ {
+		r := rr.At(i)
+		off := int64(r.Off())
+		if off < 0 || off+int64(r.Siz()) > int64(len(p)) {
+			st.relocsym(s, p)
+			return
+		}
+		if r.Siz() == 0 {
+			continue
+		}
+		t := r.Sym()
+		if t == 0 || r.Siz() != 4 || r.Weak() || (r.Type() != objabi.R_CALL && r.Type() != objabi.R_PCREL) ||
+			!l.AttrReachable(t) || l.SymSect(t) == nil {
+			st.relocsym(s, p)
+			return
+		}
+		switch l.SymType(t) {
+		case sym.STEXT, sym.SRODATA, sym.SDATA, sym.SBSS, sym.SNOPTRDATA, sym.SNOPTRBSS, sym.STYPE, sym.SGOSTRING, sym.SGOFUNC, sym.SGCBITS, sym.SRODATARELRO:
+		default:
+			st.relocsym(s, p)
+			return
+		}
+		le.PutUint32(buf[:], uint32(off))
+		le.PutUint32(buf[4:], uint32(r.Type()))
+		le.PutUint64(buf[8:], uint64(r.Add()))
+		delta := l.SymValue(t) - l.SymValue(s)
+		if st.target.IsExternal() && l.SymSect(t) != l.SymSect(s) {
+			// relocsym checks the section of the enclosing symbol.
+			// asmb2 will recompute its real addend for the host linker.
+			if outer := l.OuterSym(t); outer != 0 && l.SymSect(outer) == nil {
+				st.relocsym(s, p)
+				return
+			}
+			external++
+			le.PutUint32(buf[4:], uint32(r.Type())|1<<31)
+			delta = 0
+		}
+		le.PutUint64(buf[16:], uint64(delta))
+		h.Write(buf[:])
+	}
+	h.Sum(f.key[:0])
+	f.eligible = f.count
+	f.data = p
+	if data, ok := c.prior[f.key]; ok && len(data) == len(p) {
+		copy(p, data)
+		if external != 0 {
+			atomic.AddUint32(&l.SymSect(s).Relcount, external)
+		}
+		f.reused = f.count
+		f.forwarded = int(external)
+		return
+	}
+	st.relocsym(s, p)
+}
+
+func finishTextCache(ctxt *Link) {
+	c := textReuse
+	if c == nil {
+		return
+	}
+	var stats struct {
+		External                                            bool
+		Functions, Eligible, Hits                           int
+		Bytes, ReusedBytes                                  int
+		Relocs, EligibleRelocs, ReusedRelocs, ForwardedHits int
+	}
+	stats.External = ctxt.IsExternal()
+	var out []byte
+	if *seedOut != "" {
+		out = append(out, seedMagic...)
+	}
+	for _, s := range ctxt.Textp {
+		f := c.records[s]
+		stats.Functions++
+		stats.Bytes += int(ctxt.loader.SymSize(s))
+		stats.Relocs += f.count
+		if f.eligible == 0 {
+			continue
+		}
+		stats.Eligible++
+		stats.EligibleRelocs += f.eligible
+		if f.reused > 0 {
+			stats.Hits++
+			stats.ReusedBytes += len(f.data)
+			stats.ReusedRelocs += f.reused
+			stats.ForwardedHits += f.forwarded
+		}
+		if *seedOut != "" {
+			out = append(out, f.key[:]...)
+			out = binary.LittleEndian.AppendUint32(out, uint32(len(f.data)))
+			out = append(out, f.data...)
+		}
+	}
+	if *seedOut != "" {
+		sum := sha256.Sum256(out)
+		if err := os.WriteFile(*seedOut, append(out, sum[:]...), 0666); err != nil {
+			Exitf("save seed: %v", err)
+		}
+	}
+	if *slotStats != "" {
+		b, err := json.Marshal(stats)
+		if err != nil {
+			Exitf("encode stats: %v", err)
+		}
+		if err := os.WriteFile(*slotStats, b, 0666); err != nil {
+			Exitf("save stats: %v", err)
+		}
+	}
+	textReuse = nil
+}

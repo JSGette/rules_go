@@ -21,6 +21,7 @@ func main() {
 	root, graph, dir := os.Args[1], os.Args[2], os.Args[3]
 	internal := filepath.Join(root, "src/cmd/link/internal")
 	paths := map[string]string{filepath.Join(internal, "loader/rulesgo_graph.go"): graph}
+	paths[filepath.Join(internal, "ld/rulesgo_slots.go")] = filepath.Join(filepath.Dir(graph), "slots.go.in")
 	patch := func(rel string, changes ...string) {
 		path := filepath.Join(internal, rel)
 		data, err := os.ReadFile(path)
@@ -50,5 +51,17 @@ func main() {
         d.wq.push(symIdx)`,
 		"func deadcode(ctxt *Link) {", "func deadcode(ctxt *Link) {\n defer loader.WriteGraphStats()",
 		"isgotype := d.ldr.IsGoType(symIdx)", "if d.ldr.MarkGraph(symIdx, d.mark) { continue }\n isgotype := d.ldr.IsGoType(symIdx)")
+	patch("ld/data.go",
+		"big := false\n\tfor _, s := range ctxt.Textp {", `big := false
+ var prevText loader.Sym
+ for _, s := range ctxt.Textp {
+  if *slotLayout { va=reserveText(ctxt,s,prevText,va); prevText=s }`,
+		"st.relocsym(s, P)\n\t\tif ldr.IsGeneratedSym(s)", `if textReuse!=nil && ldr.SymType(s)==sym.STEXT {
+   textReuse.relocate(st,s,P)
+  } else {st.relocsym(s,P)}
+  if ldr.IsGeneratedSym(s)`)
+	patch("ld/main.go",
+
+		"asmb(ctxt)\n\texitIfErrors()", "initTextCache(ctxt)\n asmb(ctxt)\n exitIfErrors()\n finishTextCache(ctxt)")
 	check(json.NewEncoder(os.Stdout).Encode(map[string]any{"Replace": paths}))
 }

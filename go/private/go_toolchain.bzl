@@ -30,7 +30,7 @@ def _symbol_linker_impl(ctx):
     ctx.actions.run_shell(
         outputs = [out],
         inputs = depset(
-            [ctx.file._graph_overlay, ctx.file._graph_source, sdk.go],
+            [ctx.file._graph_overlay, ctx.file._graph_source, ctx.file._slot_source, sdk.go],
             transitive = [sdk.headers, sdk.srcs, sdk.libs, sdk.tools],
         ),
         arguments = [sdk.go.path, ctx.file._graph_overlay.path, ctx.file._graph_source.path, out.path],
@@ -64,6 +64,7 @@ go_symbol_linker = rule(
     attrs = {
         "sdk": attr.label(mandatory = True, providers = [GoSDK]),
         "_graph_overlay": attr.label(default = Label("//go/private/symbolgraph:overlay.go"), allow_single_file = True),
+        "_slot_source": attr.label(default = Label("//go/private/symbolgraph:slots.go.in"), allow_single_file = True),
         "_graph_source": attr.label(default = Label("//go/private/symbolgraph:graph.go.in"), allow_single_file = True),
     },
 )

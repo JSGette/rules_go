@@ -219,10 +219,13 @@ func link(args []string) error {
 	// generate any additional link options we need
 	goargs := goenv.goTool("link")
 	if *graphLinker != "" {
-		if *graphManifest == "" || *planIn == "" {
-			return fmt.Errorf("package graphs require a manifest and a link plan")
+		if *planIn == "" {
+			return fmt.Errorf("experimental linker requires a link plan")
 		}
-		goargs = []string{abs(*graphLinker), "-rulesgo-graphs", *graphManifest}
+		goargs = []string{abs(*graphLinker)}
+		if *graphManifest != "" {
+			goargs = append(goargs, "-rulesgo-graphs", *graphManifest)
+		}
 	}
 	goargs = append(goargs, "-importcfg", importcfgName)
 
