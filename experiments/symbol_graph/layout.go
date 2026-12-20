@@ -114,14 +114,19 @@ func run() error {
 	prev := make(map[string]map[string]function)
 	prevFile := make(map[string]string)
 	// datadog.py saves only changed binaries. Read the initial state first.
-	for _, step := range []string{"start", "single1", "single2", "single3", "single4", "all1", "all2", "all3", "all4"} {
+	steps := []string{"start", "single1", "single2", "single3", "single4", "all1", "all2", "all3", "all4"}
+	fixed := len(os.Args) == 3 && os.Args[2] == "-fixed"
+	if fixed {
+		steps = []string{"start", "single1", "all1", "body"}
+	}
+	for _, step := range steps {
 		dir := filepath.Join(os.Args[1], step)
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			return err
 		}
 		want := 6
-		if strings.HasPrefix(step, "single") {
+		if strings.HasPrefix(step, "single") || step == "body" {
 			want = 1
 		}
 		if len(entries) != want {
@@ -131,13 +136,17 @@ func run() error {
 			name := e.Name()
 			path := filepath.Join(dir, name)
 			previous := prevFile[name]
-			prevFile[name] = path
+			if step == "start" || !fixed {
+				prevFile[name] = path
+			}
 			symbols, err := functions(path)
 			if err != nil {
 				return err
 			}
 			old := prev[name]
-			prev[name] = symbols
+			if step == "start" || !fixed {
+				prev[name] = symbols
+			}
 			if step == "start" {
 				continue
 			}
@@ -184,8 +193,8 @@ func run() error {
 }
 
 func main() {
-	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "expected snapshots directory")
+	if len(os.Args) != 2 && !(len(os.Args) == 3 && os.Args[2] == "-fixed") {
+		fmt.Fprintln(os.Stderr, "expected snapshots directory and optional -fixed")
 		os.Exit(2)
 	}
 	if err := run(); err != nil {
