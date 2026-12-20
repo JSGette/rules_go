@@ -216,3 +216,48 @@ compact_reach
 if "$go" tool link -o invalid -importcfg final.cfg driver.a >error 2>&1; then exit 1;fi
 grep -q 'fingerprint mismatch' error
 echo 'final fingerprint validation PASS'
+
+# Reuse one text template and layout across an edit confined to DWARF.
+cat > const.go <<'GO'
+package sample
+const probe = 5000
+const Negative = -800
+//go:noinline
+func First() int {return 101}
+GO
+cat > driver.go <<'GO'
+package main
+import "sample"
+func main() {println(sample.First())}
+GO
+cp cfg const.cfg
+echo 'packagefile sample=const.a' >>const.cfg
+const_split(){
+ "$go" tool compile -p sample -pack -o const.a const.go
+ ./graphlink -rulesgo-split-dwarf const.a normalized.a values
+}
+const_split
+"$go" tool compile -p main -importcfg const.cfg -pack -o driver.a driver.go
+./graphlink -rulesgo-make-template normalized.a hole.a const.cfg hole.cfg const.a
+./graphlink -compressdwarf=false -o scratch -importcfg hole.cfg -rulesgo-template hole.a -rulesgo-layout const.layout -rulesgo-template-dwarf driver.a
+./graphlink -rulesgo-fill-dwarf values const.layout first.patch
+grep -q 'sample.probe' first.patch
+grep -q 'sample.Negative' first.patch
+cp normalized.a orig.norm
+sed -i 's/5000/5001/' const.go
+const_split
+cmp orig.norm normalized.a
+./graphlink -rulesgo-fill-dwarf values const.layout second.patch
+! cmp -s first.patch second.patch || exit 1
+sed -i 's/5001/8192/' const.go
+const_split
+! cmp -s orig.norm normalized.a || exit 1
+if ./graphlink -rulesgo-fill-dwarf values const.layout unused 2>error; then exit 1;fi
+grep -q 'stale DWARF layout' error
+printf 'DWARF constant template PASS\n'
+# The same-width change to an exported constant must still change export data.
+sed -i 's/-800/-801/' const.go
+cp normalized.a exported.norm
+const_split
+! cmp -s exported.norm normalized.a || exit 1
+printf 'exported constant invalidation PASS\n'

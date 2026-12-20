@@ -14,10 +14,12 @@ from dwarf_blocks import grow
 from load_http import Handler
 from template import info, iterations
 
+CONSTANTS = "--constants" in sys.argv
+MODE = "const" if CONSTANTS else "template"
 TARGET = "//pkg/trace/sampler:sampler_test"
 NAME = "sampler_test"
 BASE = DD / "bazel-bin/pkg/trace/sampler/sampler_test_"
-INIT = json.loads((ROOT.parent / "cold.json").read_bytes())["template"]["outputs"][NAME]
+INIT = json.loads((ROOT.parent / "cold.json").read_bytes())[MODE]["outputs"][NAME]
 TREE = BASE / (NAME + ".prelink")
 
 
@@ -38,7 +40,23 @@ def run(label, port):
     ]
     with (ROOT / (label + ".log")).open("w") as log:
         subprocess.run(args, stdout=log, stderr=subprocess.STDOUT, check=True)
-    return info(BASE / NAME, "template")
+    if CONSTANTS:
+        from template_constants import info as inspect_constants
+
+        row = inspect_constants(BASE / NAME, MODE)
+        dump = subprocess.run(
+            ["readelf", "--debug-dump=info", str(BASE / NAME)],
+            capture_output=True,
+            check=True,
+        )
+        suffix = b"sampler.maxCatalogEntries"
+        pos = dump.stdout.find(suffix)
+        block = dump.stdout[pos : pos + 512].splitlines()
+        if pos < 0 or len(block) < 3 or b"DW_AT_const_value" not in block[2]:
+            raise ValueError("unexpected constant record")
+        row["debug_value"] = int(block[2].rsplit(b":", 1)[1])
+        return row
+    return info(BASE / NAME, MODE)
 
 
 def move_tree(src, dst):
@@ -83,13 +101,21 @@ def probe():
             tree = TREE.resolve()
             move_tree(tree, backup)
             try:
-                iterations(1)
+                if CONSTANTS:
+                    from template_constants import limit
+
+                    limit(5001)
+                else:
+                    iterations(1)
                 outputs["edit"] = run("edit", server.server_port)
             finally:
                 if not tree.exists():
                     move_tree(backup, tree)
             restore()
-            grow(1)
+            if CONSTANTS:
+                limit(8192)
+            else:
+                grow(1)
             outputs["change"] = run("change", server.server_port)
         finally:
             restore()
@@ -116,7 +142,9 @@ def event(label):
             for o in row["inputs"]
             if o["path"].endswith(".a")
         }
-        if any(p.endswith("sampler_test.internal.a") for p in archives):
+        if any(
+            p.endswith(("sampler_test.internal.a", ".normalized.a")) for p in archives
+        ):
             raise ValueError("unexpected raw archive input")
         selected.append(
             {
@@ -159,7 +187,15 @@ def verify():
         or a["outputs"] != b["outputs"]
     ):
         raise ValueError("unexpected template inputs or outputs")
-    for step, ref in zip(events, ("start", "iterations1", "grow1")):
+    steps = (
+        ("start", "limit1", "width") if CONSTANTS else ("start", "iterations1", "grow1")
+    )
+    if CONSTANTS and (
+        [rows[k]["debug_value"] for k in events] != [5000, 5001, 8192]
+        or rows["base"]["dwarf"] == rows["edit"]["dwarf"]
+    ):
+        raise ValueError("DWARF patch was not applied correctly")
+    for step, ref in zip(events, steps):
         if rows[step]["binary"] != refs[ref]:
             raise ValueError("mismatch " + step)
     for k in ("archive", "shape", "object", "layout", "patch", "binary"):
@@ -175,7 +211,11 @@ def verify():
             {"events": events, "outputs": rows, "http": trace}, indent=2, sort_keys=True
         )
     )
-    print("verified AC hit and go.o retrieval on a live edit, miss on growth")
+    print(
+        "verified AC hit and go.o retrieval, miss on width change"
+        if CONSTANTS
+        else "verified AC hit and go.o retrieval on a live edit, miss on growth"
+    )
 
 
 if __name__ == "__main__":
