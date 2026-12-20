@@ -8,8 +8,10 @@ from pathlib import Path
 from datadog import DD, ROOT, RUNNER, edit, restore, tests
 from dwarf import digest, inspect_elf
 
+DWARF_ACTIONS = ("GoLink", "GoDwarfCompress", "GoDwarfPack")
 
-def run(label, cache, mode="cache"):
+
+def run(label, cache, mode="cache", actions=DWARF_ACTIONS):
     bep = ROOT / (label + ".bep")
     log = ROOT / (label + ".log")
     with log.open("w") as out:
@@ -30,7 +32,7 @@ def run(label, cache, mode="cache"):
     for line in bep.read_text().splitlines():
         e = json.loads(line)
         a = e.get("action", {})
-        if a.get("type") in ("GoLink", "GoDwarfCompress", "GoDwarfPack"):
+        if a.get("type") in actions:
             result["actions"].append(
                 {
                     "type": a["type"],
@@ -73,7 +75,7 @@ def main():
         restore()
 
 
-def read_events():
+def read_events(actions=DWARF_ACTIONS):
     """Extract evidence without exporting environment variables and arguments."""
     decoder = json.JSONDecoder()
     table = {}
@@ -89,9 +91,9 @@ def read_events():
             if r.get("targetLabel") != "//pkg/trace/sampler:sampler_test":
                 continue
             name = r["mnemonic"]
-            if name not in ("GoLink", "GoDwarfCompress", "GoDwarfPack"):
+            if name not in actions:
                 continue
-            if name == "GoDwarfCompress":
+            if name in ("GoDwarfCompress", "GoRelocate"):
                 name = Path(r["listedOutputs"][0]).name
             table[step][name] = {
                 "strategy": r["runner"],
