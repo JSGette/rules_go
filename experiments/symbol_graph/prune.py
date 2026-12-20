@@ -100,7 +100,7 @@ def info(exe, mode, archive=None):
     return out
 
 
-def collect(mode, step, wall, bep, base=DD):
+def collect(mode, step, wall, bep, base=DD, inspect=info, actions=ACTIONS):
     outputs = {}
     for line in bep.read_text().splitlines():
         obj = json.loads(line)
@@ -110,7 +110,7 @@ def collect(mode, step, wall, bep, base=DD):
             if "_test_/" not in f["name"] or not f["name"].endswith("_test"):
                 continue
             exe = base.joinpath(*f["pathPrefix"], f["name"])
-            outputs[exe.name] = info(exe, mode)
+            outputs[exe.name] = inspect(exe, mode)
             if f.get("digest") and f["digest"] != outputs[exe.name]["binary"]:
                 raise ValueError(exe)
     if len(outputs) != 6:
@@ -119,7 +119,7 @@ def collect(mode, step, wall, bep, base=DD):
     cpu = {}
     for a in summary["actionData"]:
         k = a["mnemonic"]
-        if k not in ACTIONS:
+        if k not in actions:
             continue
         counts[k] = int(a.get("actionsExecuted", 0))
         cpu[k] = round(
@@ -139,7 +139,7 @@ def collect(mode, step, wall, bep, base=DD):
     }
 
 
-def run(mode, step, samples=SAMPLES):
+def run(mode, step, samples=SAMPLES, *, inspect=info, actions=ACTIONS):
     dest = ROOT / mode
     dest.mkdir(exist_ok=True)
     bep = dest / (step + ".bep")
@@ -152,7 +152,7 @@ def run(mode, step, samples=SAMPLES):
             check=True,
         )
         wall = round(time.monotonic() - begin, 4)
-    row = collect(mode, step, wall, bep)
+    row = collect(mode, step, wall, bep, inspect=inspect, actions=actions)
     print(mode, step, wall, row["counts"], flush=True)
     with samples.open("a") as out:
         print(json.dumps(row, sort_keys=True), file=out)

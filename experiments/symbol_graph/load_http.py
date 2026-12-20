@@ -43,7 +43,8 @@ class Handler(BaseHTTPRequestHandler):
             kind == "cas"
             and key != wanted
             and key not in getattr(self.server, "additional", ())
-        ) or size > 16 * 1024 * 1024:
+            and not (getattr(self.server, "tree_member", "") and size < 65536)
+        ) or size > getattr(self.server, "max_blob", 16 * 1024 * 1024):
             while size:
                 chunk = self.rfile.read(min(size, 128 * 1024))
                 if not chunk:
@@ -55,7 +56,14 @@ class Handler(BaseHTTPRequestHandler):
             if kind == "cas" and digest(body) != key:
                 self.reply(400)
                 return
-            if kind == "cas" or wanted.encode() in body:
+            member = getattr(self.server, "tree_member", "")
+            retain = kind == "cas" and (
+                not member
+                or member.encode() in body
+                or key in self.server.additional
+                or key == wanted
+            )
+            if retain or (kind == "ac" and wanted.encode() in body):
                 self.server.entries[self.path] = body
                 self.server.trace.append(["PUT", self.path, len(body)])
         self.reply(200)
