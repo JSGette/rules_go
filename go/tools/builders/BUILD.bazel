@@ -194,6 +194,7 @@ filegroup(
         "dwarf.go",
         "dwarf_blocks.go",
         "edit.go",
+        "elf_template.go",
         "embedcfg.go",
         "env.go",
         "filter.go",

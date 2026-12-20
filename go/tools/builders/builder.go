@@ -79,6 +79,10 @@ func main() {
 		action = dwarfPack
 	case "relocate":
 		action = relocateText
+	case "elfdebug":
+		action = elfDebug
+	case "elffinalize":
+		action = elfFinalize
 	case "hostlink":
 		action = hostlink
 	case "gennogomain":

@@ -179,3 +179,105 @@ func TestDwarfBadBlock(t *testing.T) {
 		}
 	}
 }
+
+func TestHostPlacements(t *testing.T) {
+	section := func(name string, addr, size uint64) *elf.Section {
+		return &elf.Section{SectionHeader: elf.SectionHeader{Name: name, Addr: addr, Size: size}}
+	}
+	binary := &elf.File{Sections: []*elf.Section{section(".text", 0x4000, 32), section(".debug_info", 0, 200)}}
+	obj := &elf.File{Sections: []*elf.Section{section(".text", 0, 16), section(".debug_info", 0, 100)}}
+	lines := " .text 0x4010 0x10 tree/go.o\n .debug_info 0x08 0x64 tree/go.o\n"
+	got, err := hostPlacements([]byte(lines), "tree/go.o", binary, obj)
+	if err != nil || got.Text != (hostExtent{16, 16}) || got.Info != (hostExtent{8, 100}) {
+		t.Fatalf("%+v %v", got, err)
+	}
+	for _, bad := range []string{"", lines + lines, " .text 0x4020 0x10 tree/go.o\n .debug_info 0x08 0x64 tree/go.o\n", " .text 0x4000 8 tree/go.o\n .debug_info 0x08 0x64 tree/go.o\n"} {
+		if _, err := hostPlacements([]byte(bad), "tree/go.o", binary, obj); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+	if _, err := (hostExtent{^uint64(0), 4}).slice([]byte{1}); err == nil {
+		t.Fatal("overflowing contribution accepted")
+	}
+}
+
+func TestRepackHostInfo(t *testing.T) {
+	raw := bytes.Repeat([]byte("abcd"), 512)
+	first, err := compressDwarfPart(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Put a string table after the compressed section.
+	data := dwarfFixture(t)
+	le := binary.LittleEndian
+	oldTable := le.Uint64(data[40:])
+	oldNames := le.Uint64(data[oldTable+2*64+24:])
+	head := bytes.Clone(data[oldTable:])
+	le.PutUint64(head[64+8:], uint64(elf.SHF_COMPRESSED))
+	le.PutUint64(head[64+32:], uint64(len(first)))
+	le.PutUint64(head[64+48:], 8)
+	le.PutUint64(head[128+24:], uint64(64+len(first)))
+	names := data[oldNames : oldNames+le.Uint64(head[128+32:])]
+	data = dwarfAlign(append(append(bytes.Clone(data[:64]), first...), names...), 8)
+	le.PutUint64(data[40:], uint64(len(data)))
+	data = append(data, head...)
+	if _, err = repackInfo(data, first[:12]); err == nil {
+		t.Fatal("short header accepted")
+	}
+	rand.New(rand.NewSource(11)).Read(raw)
+	second, err := compressDwarfPart(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grown, err := repackInfo(data, second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, _, err := dwarfELF(grown)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := f.Section(".debug_info").Data()
+	if err != nil || !bytes.Equal(decoded, raw) {
+		t.Fatalf("invalid debug round trip: %v", err)
+	}
+	back, err := repackInfo(grown, first)
+	if err != nil || !bytes.Equal(back, data) {
+		t.Fatalf("ELF mismatch on shrink: %v", err)
+	}
+}
+
+// Use a raw GoHostLink output, before FIPS and Go content ID rewriting.
+func TestHostBuildID(t *testing.T) {
+	path := os.Getenv("ELF_TEMPLATE_FIXTURE")
+	if path == "" {
+		t.Skip("set ELF_TEMPLATE_FIXTURE to a .host.elf output")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = hostID(raw, true); err != nil {
+		t.Fatal(err)
+	}
+	orig := bytes.Clone(raw)
+	f, _, err := dwarfELF(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offset := f.Section(".text").Offset
+	raw[offset] ^= 1
+	if hostID(raw, true) == nil {
+		t.Fatal("accepted a stale GNU build ID")
+	}
+	if err = hostID(raw, false); err != nil {
+		t.Fatal(err)
+	}
+	if err = hostID(raw, true); err != nil {
+		t.Fatal(err)
+	}
+	raw[offset] ^= 1
+	if err = hostID(raw, false); err != nil || !bytes.Equal(raw, orig) {
+		t.Fatalf("GNU ID differs from host link after round trip: %v", err)
+	}
+}

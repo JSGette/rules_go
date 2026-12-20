@@ -489,6 +489,7 @@ func hostlink(args []string) error {
 	flags := flag.NewFlagSet("hostlink", flag.ContinueOnError)
 	e := envFlags(flags)
 	tree := flags.String("prelink", "", "Input prelink tree.")
+	elfLayout := flags.String("elf_layout", "", "Capture a GNU BFD ELF template and go.o offsets.")
 	dwarfPatch := flags.String("dwarf_patch", "", "DWARF integer values for a Go object template.")
 	fill := flags.String("template_patch", "", "Live instruction bytes for a Go object template.")
 	var patches multiFlag
@@ -514,7 +515,11 @@ func hostlink(args []string) error {
 	ordinary := plan.Version == 1 && len(patches) == 0 && *fill == ""
 	template := (plan.Version == 3 || plan.Version == 4) && *fill != "" && len(patches) == 0 && plan.SDK == "go1.26.10"
 	deferred := *fill == "" && plan.Version == 2 && len(patches) == relocShards && plan.SDK == "go1.26.10"
-	if (plan.Version == 4) != (*dwarfPatch != "") || (!ordinary && !deferred && !template) || plan.NativeInsertIndex < 0 || plan.NativeInsertIndex > len(plan.Args) {
+	valid := (plan.Version == 4) == (*dwarfPatch != "") && (ordinary || deferred || template)
+	if *elfLayout != "" {
+		valid = plan.Version == 4 && plan.SDK == "go1.26.10" && plan.ContentBuildID && *dwarfPatch == "" && *fill == "" && len(patches) == 0
+	}
+	if !valid || plan.NativeInsertIndex < 0 || plan.NativeInsertIndex > len(plan.Args) {
 		return fmt.Errorf("unsupported or invalid prelink recipe")
 	}
 	if err := validatePrelinkSDKVersions(runtime.Version(), plan.SDK); err != nil {
@@ -564,6 +569,16 @@ func hostlink(args []string) error {
 		}
 		linkArgs = append(linkArgs, arg)
 	}
+	var mapPath string
+	if *elfLayout != "" {
+		dir, err := os.MkdirTemp(filepath.Dir(*output), ".host-map-*")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(dir)
+		mapPath = filepath.Join(dir, "link.map")
+		linkArgs = append(linkArgs, "-Xlinker", "-Map", "-Xlinker", mapPath)
+	}
 	command, cleanup, err := prelinkHostResponse(ccCommandArgs(compiler, root, linkArgs), filepath.Dir(*output))
 	if err != nil {
 		return err
@@ -571,6 +586,9 @@ func hostlink(args []string) error {
 	defer cleanup()
 	if err := e.runCommand(command); err != nil {
 		return err
+	}
+	if *elfLayout != "" {
+		return recordHostLayout(*output, filepath.Join(*tree, "go.o"), mapPath, *elfLayout)
 	}
 	if err := finalizePrelinkELF(*output); err != nil {
 		return fmt.Errorf("finalizing prelink executable: %w", err)
