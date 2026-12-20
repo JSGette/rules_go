@@ -4,24 +4,32 @@ import json
 import subprocess
 import sys
 import threading
-from collections import Counter
 from contextlib import ExitStack
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 from datadog import DD, ROOT, RUNNER, restore
-from elf_sections import NEW, change, info
+from elf_sections import NEW, change
+from elf_sections import info as section_info
+from elf_shards import TARGETS
+from elf_shards import info as shard_info
 from load_http import Handler
 
 TARGET = "//pkg/trace/sampler:sampler_test"
 EXE = DD / "bazel-bin/pkg/trace/sampler/sampler_test_/sampler_test"
 STEPS = ("start", "grow1", "grow2", "grow3")
+SHARDED = "--shards" in sys.argv
+MODE = "shards" if SHARDED else "sections"
 REFS = {
     r["step"]: r["outputs"][EXE.name]
-    for r in map(json.loads, (ROOT.parent / "sections.jsonl").read_text().splitlines())
-    if r["mode"] == "sections"
+    for r in map(json.loads, (ROOT.parent / f"{MODE}.jsonl").read_text().splitlines())
+    if r["mode"] == MODE
 }
-FILES = dict(zip(NEW, ("debug.reloc", "pc.tables"), strict=True))
+FILES = (
+    {name: "debug.reloc." + name for name in TARGETS}
+    if SHARDED
+    else dict(zip(NEW, ("debug.reloc", "pc.tables"), strict=True))
+)
 BLOBS = {REFS["start"][k] for k in FILES.values()}
 
 
@@ -44,7 +52,7 @@ def run(step, port):
     ]
     with (ROOT / (step + ".log")).open("w") as log:
         subprocess.run(args, stdout=log, stderr=subprocess.STDOUT, check=True)
-    return info(EXE, "sections")
+    return (shard_info if SHARDED else section_info)(EXE, MODE)
 
 
 def restore_file(backup, generated):
@@ -52,12 +60,23 @@ def restore_file(backup, generated):
         backup.rename(generated)
 
 
+def read_records():
+    if SHARDED:
+        records = []
+        for name in TARGETS:
+            data = Path(f"{EXE}.debug.refs.{name}").read_bytes()
+            records.extend((name, data[i : i + 8]) for i in range(5, len(data), 8))
+        return records
+    data = Path(f"{EXE}.debug.refs").read_bytes()
+    return [(TARGETS[data[i + 8] - 1], data[i : i + 8]) for i in range(4, len(data), 9)]
+
+
 def probe():
     subprocess.run(["git", "diff", "--exit-code", "HEAD"], check=True, cwd=DD)
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.entries = {}
         server.trace = []
-        server.wanted = REFS["start"]["debug.reloc"]
+        server.wanted = REFS["start"][next(iter(FILES.values()))]
         server.additional = BLOBS
         server.wanted_actions = BLOBS
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -82,27 +101,15 @@ def probe():
                             generated.rename(backup)
                             stack.callback(restore_file, backup, generated)
                     outputs[step] = run(step, server.server_port)
-                    refs = Path(f"{EXE}.debug.refs").read_bytes()
+                    refs = read_records()
                     if prev is not None:
                         if len(prev) != len(refs):
                             raise ValueError("unexpected record count")
-                        # Report which destination sections changed at each ordinal.
-                        labels = [
-                            "",
-                            "info",
-                            "abbrev",
-                            "line",
-                            "rnglists",
-                            "loclists",
-                            "addr",
-                        ]
-                        changes[step] = dict(
-                            Counter(
-                                labels[refs[i + 8]]
-                                for i in range(4, len(refs), 9)
-                                if refs[i : i + 9] != prev[i : i + 9]
-                            )
-                        )
+                        counts = {}
+                        for before, (name, record) in zip(prev, refs, strict=True):
+                            if before != (name, record):
+                                counts[name] = counts.get(name, 0) + 1
+                        changes[step] = counts
                     prev = refs
         finally:
             restore()
@@ -127,6 +134,8 @@ def events(step):
             continue
         (output,) = r["actualOutputs"]
         name = Path(output["path"]).name
+        if name not in {f"{EXE.name}.{suffix}" for suffix in FILES.values()}:
+            continue
         if name in selected:
             raise ValueError(name)
         selected[name] = {

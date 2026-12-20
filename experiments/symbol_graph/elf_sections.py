@@ -92,7 +92,7 @@ def info(exe, mode):
     return row
 
 
-def run(mode, step):
+def run(mode, step, inspect=info, samples=SAMPLES):
     dest = ROOT / mode
     dest.mkdir(exist_ok=True)
     bep = dest / (step + ".bep")
@@ -110,7 +110,7 @@ def run(mode, step):
             check=True,
         )
         elapsed = round(time.monotonic() - begin, 4)
-    row = prune.collect(mode, step, elapsed, bep, DD, info, TRACK)
+    row = prune.collect(mode, step, elapsed, bep, DD, inspect, TRACK)
     ran = {k: [] for k in NEW}
     for line in bep.read_text().splitlines():
         e = json.loads(line)
@@ -121,23 +121,23 @@ def run(mode, step):
         raise ValueError("missing action events")
     row["ran"] = ran
     print(mode, step, elapsed, ran if mode == "sections" else "", flush=True)
-    with SAMPLES.open("a") as out:
+    with samples.open("a") as out:
         print(json.dumps(row, sort_keys=True), file=out)
     return row
 
 
-def cold():
-    d = ROOT / "sections"
+def cold(mode="sections", inspect=info, output="cold.json"):
+    d = ROOT / mode
     row = prune.collect(
-        "sections",
+        mode,
         "cold",
         float((d / "cold.wall").read_text()),
         d / "cold.bep",
         DD,
-        info,
+        inspect,
         TRACK,
     )
-    (ROOT / "cold.json").write_text(json.dumps(row, sort_keys=True))
+    (ROOT / output).write_text(json.dumps(row, sort_keys=True))
 
 
 def measure():
